@@ -1,0 +1,368 @@
+import type { FastifyInstance, FastifyPluginAsync } from 'fastify';
+import { authenticateOrInternal, authenticateRequest } from '../../auth/hook.js';
+import { ForbiddenError } from '../../utils/errors.js';
+import {
+  assignMemberRolesSchema,
+  banUserSchema,
+  createCategorySchema,
+  createChannelSchema,
+  createInviteSchema,
+  createRoleSchema,
+  createSpaceSchema,
+  editCategorySchema,
+  editChannelSchema,
+  editRoleSchema,
+  editSpaceSchema,
+  membersQuerySchema,
+  spaceCategoryParamSchema,
+  spaceChannelParamSchema,
+  spaceChannelUserParamSchema,
+  spaceIdParamSchema,
+  spaceRoleParamSchema,
+  spaceUserParamSchema,
+} from './spaces.schema.js';
+import { SpacesService, defaultSpacesService } from './spaces.service.js';
+
+export const spacesRoutes: FastifyPluginAsync<{ service?: SpacesService }> = async (
+  app: FastifyInstance,
+  opts
+) => {
+  const service = opts.service ?? defaultSpacesService;
+
+  // POST /spaces — create space with default @everyone role and #general + General voice channels
+  app.post('/spaces', { preHandler: [authenticateRequest] }, async (request, reply) => {
+    const body = createSpaceSchema.parse(request.body);
+    const created = await service.createSpace(request.user.userId, body);
+    return reply.status(201).send(created);
+  });
+
+  // GET /spaces — list current user's spaces
+  app.get('/spaces', { preHandler: [authenticateRequest] }, async (request, reply) => {
+    const spaces = await service.listMySpaces(request.user.userId);
+    return reply.status(200).send({ spaces });
+  });
+
+  // POST /spaces/join/:code — join space via invite code (registered before :id ambiguity)
+  app.post<{ Params: { code: string } }>(
+    '/spaces/join/:code',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const code = request.params.code?.trim();
+      const res = await service.joinViaInvite(code, request.user.userId);
+      return reply.status(200).send(res);
+    }
+  );
+
+  // GET /spaces/:id — space metadata + visible channels + roles + myPermissions
+  app.get<{ Params: { id: string } }>(
+    '/spaces/:id',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id } = spaceIdParamSchema.parse(request.params);
+      const detail = await service.getSpaceDetail(id, request.user.userId);
+      return reply.status(200).send(detail);
+    }
+  );
+
+  // PATCH /spaces/:id — edit space (MANAGE_SPACE)
+  app.patch<{ Params: { id: string } }>(
+    '/spaces/:id',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id } = spaceIdParamSchema.parse(request.params);
+      const body = editSpaceSchema.parse(request.body);
+      const updated = await service.editSpace(id, request.user.userId, body);
+      return reply.status(200).send({ space: updated });
+    }
+  );
+
+  // DELETE /spaces/:id — delete space (owner only)
+  app.delete<{ Params: { id: string } }>(
+    '/spaces/:id',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id } = spaceIdParamSchema.parse(request.params);
+      await service.deleteSpace(id, request.user.userId);
+      return reply.status(204).send();
+    }
+  );
+
+  // Invites
+  app.post<{ Params: { id: string } }>(
+    '/spaces/:id/invites',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id } = spaceIdParamSchema.parse(request.params);
+      const body = createInviteSchema.parse(request.body ?? {});
+      const invite = await service.createInvite(id, request.user.userId, body);
+      return reply.status(201).send({ invite });
+    }
+  );
+
+  app.get<{ Params: { id: string } }>(
+    '/spaces/:id/invites',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id } = spaceIdParamSchema.parse(request.params);
+      const invites = await service.listInvites(id, request.user.userId);
+      return reply.status(200).send({ invites });
+    }
+  );
+
+  app.delete<{ Params: { id: string; code: string } }>(
+    '/spaces/:id/invites/:code',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id } = spaceIdParamSchema.parse(request.params);
+      await service.revokeInvite(id, request.user.userId, request.params.code);
+      return reply.status(204).send();
+    }
+  );
+
+  // Members & Bans
+  app.get<{ Params: { id: string } }>(
+    '/spaces/:id/members',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id } = spaceIdParamSchema.parse(request.params);
+      const query = membersQuerySchema.parse(request.query);
+      const res = await service.listMembers(id, request.user.userId, query.limit, query.before);
+      return reply.status(200).send(res);
+    }
+  );
+
+  app.delete<{ Params: { id: string; userId: string } }>(
+    '/spaces/:id/members/:userId',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id, userId } = spaceUserParamSchema.parse(request.params);
+      await service.kickMember(id, request.user.userId, userId);
+      return reply.status(204).send();
+    }
+  );
+
+  app.post<{ Params: { id: string } }>(
+    '/spaces/:id/bans',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id } = spaceIdParamSchema.parse(request.params);
+      const body = banUserSchema.parse(request.body);
+      await service.banMember(id, request.user.userId, body.userId, body.reason);
+      return reply.status(201).send({ banned: true, userId: body.userId });
+    }
+  );
+
+  app.get<{ Params: { id: string } }>(
+    '/spaces/:id/bans',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id } = spaceIdParamSchema.parse(request.params);
+      const bans = await service.listBans(id, request.user.userId);
+      return reply.status(200).send({ bans });
+    }
+  );
+
+  app.delete<{ Params: { id: string; userId: string } }>(
+    '/spaces/:id/bans/:userId',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id, userId } = spaceUserParamSchema.parse(request.params);
+      await service.unbanMember(id, request.user.userId, userId);
+      return reply.status(204).send();
+    }
+  );
+
+  // Roles
+  app.get<{ Params: { id: string } }>(
+    '/spaces/:id/roles',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id } = spaceIdParamSchema.parse(request.params);
+      const roles = await service.listRoles(id, request.user.userId);
+      return reply.status(200).send({ roles });
+    }
+  );
+
+  app.post<{ Params: { id: string } }>(
+    '/spaces/:id/roles',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id } = spaceIdParamSchema.parse(request.params);
+      const body = createRoleSchema.parse(request.body);
+      const role = await service.createRole(id, request.user.userId, body);
+      return reply.status(201).send({ role });
+    }
+  );
+
+  app.patch<{ Params: { id: string; roleId: string } }>(
+    '/spaces/:id/roles/:roleId',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id, roleId } = spaceRoleParamSchema.parse(request.params);
+      const body = editRoleSchema.parse(request.body);
+      const role = await service.editRole(id, request.user.userId, roleId, body);
+      return reply.status(200).send({ role });
+    }
+  );
+
+  app.delete<{ Params: { id: string; roleId: string } }>(
+    '/spaces/:id/roles/:roleId',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id, roleId } = spaceRoleParamSchema.parse(request.params);
+      await service.deleteRole(id, request.user.userId, roleId);
+      return reply.status(204).send();
+    }
+  );
+
+  app.put<{ Params: { id: string; userId: string } }>(
+    '/spaces/:id/members/:userId/roles',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id, userId } = spaceUserParamSchema.parse(request.params);
+      const body = assignMemberRolesSchema.parse(request.body);
+      const roleIds = body.roleIds ?? body.roles ?? [];
+      const member = await service.assignMemberRoles(id, request.user.userId, userId, roleIds);
+      return reply.status(200).send({ member });
+    }
+  );
+
+  // Categories
+  app.post<{ Params: { id: string } }>(
+    '/spaces/:id/categories',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id } = spaceIdParamSchema.parse(request.params);
+      const body = createCategorySchema.parse(request.body);
+      const category = await service.createCategory(id, request.user.userId, body);
+      return reply.status(201).send({ category });
+    }
+  );
+
+  app.patch<{ Params: { id: string; catId: string } }>(
+    '/spaces/:id/categories/:catId',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id, catId } = spaceCategoryParamSchema.parse(request.params);
+      const body = editCategorySchema.parse(request.body);
+      const category = await service.editCategory(id, request.user.userId, catId, body);
+      return reply.status(200).send({ category });
+    }
+  );
+
+  app.delete<{ Params: { id: string; catId: string } }>(
+    '/spaces/:id/categories/:catId',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id, catId } = spaceCategoryParamSchema.parse(request.params);
+      await service.deleteCategory(id, request.user.userId, catId);
+      return reply.status(204).send();
+    }
+  );
+
+  // Channels
+  app.get<{ Params: { id: string } }>(
+    '/spaces/:id/channels',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id } = spaceIdParamSchema.parse(request.params);
+      const channels = await service.listChannels(id, request.user.userId);
+      return reply.status(200).send({ channels });
+    }
+  );
+
+  app.post<{ Params: { id: string } }>(
+    '/spaces/:id/channels',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id } = spaceIdParamSchema.parse(request.params);
+      const body = createChannelSchema.parse(request.body);
+      const channel = await service.createChannel(id, request.user.userId, body);
+      return reply.status(201).send({ channel });
+    }
+  );
+
+  app.patch<{ Params: { id: string; chId: string } }>(
+    '/spaces/:id/channels/:chId',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id, chId } = spaceChannelParamSchema.parse(request.params);
+      const body = editChannelSchema.parse(request.body);
+      const channel = await service.editChannel(id, request.user.userId, chId, body);
+      return reply.status(200).send({ channel });
+    }
+  );
+
+  app.delete<{ Params: { id: string; chId: string } }>(
+    '/spaces/:id/channels/:chId',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id, chId } = spaceChannelParamSchema.parse(request.params);
+      await service.deleteChannel(id, request.user.userId, chId);
+      return reply.status(204).send();
+    }
+  );
+
+  // Voice channel join token endpoint (delegates to voice-service /internal/spaces/:spaceId/channels/:chId/join)
+  app.post<{ Params: { id: string; chId: string } }>(
+    '/spaces/:id/channels/:chId/voice/join',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id, chId } = spaceChannelParamSchema.parse(request.params);
+      const tokenData = await service.joinVoiceChannel(id, chId, request.user.userId);
+      return reply.status(200).send(tokenData);
+    }
+  );
+
+  // Permissions evaluation (accessible via INTERNAL_TOKEN from chat/voice services OR authenticated space member)
+  app.get<{ Params: { id: string; userId: string } }>(
+    '/spaces/:id/permissions/:userId',
+    { preHandler: [authenticateOrInternal] },
+    async (request, reply) => {
+      const { id, userId } = spaceUserParamSchema.parse(request.params);
+      const isInternal = Boolean((request as any).isInternalService);
+
+      if (!isInternal) {
+        const caller = await service.resolveEffectivePermissions(id, request.user.userId);
+        if (!caller.isMember) {
+          throw new ForbiddenError('You are not a member of this space', 'not_a_member');
+        }
+      }
+
+      const resolved = await service.resolveEffectivePermissions(id, userId);
+      return reply.status(200).send({
+        userId,
+        spaceId: id,
+        isMember: resolved.isMember,
+        isOwner: resolved.isOwner,
+        permissions: resolved.permissions.toString(),
+      });
+    }
+  );
+
+  app.get<{ Params: { id: string; chId: string; userId: string } }>(
+    '/spaces/:id/channels/:chId/permissions/:userId',
+    { preHandler: [authenticateOrInternal] },
+    async (request, reply) => {
+      const { id, chId, userId } = spaceChannelUserParamSchema.parse(request.params);
+      const isInternal = Boolean((request as any).isInternalService);
+
+      if (!isInternal) {
+        const caller = await service.resolveEffectivePermissions(id, request.user.userId);
+        if (!caller.isMember) {
+          throw new ForbiddenError('You are not a member of this space', 'not_a_member');
+        }
+      }
+
+      const resolved = await service.resolveEffectivePermissions(id, userId, chId);
+      return reply.status(200).send({
+        userId,
+        spaceId: id,
+        channelId: chId,
+        isMember: resolved.isMember,
+        isOwner: resolved.isOwner,
+        permissions: resolved.permissions.toString(),
+      });
+    }
+  );
+};

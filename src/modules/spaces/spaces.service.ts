@@ -1,0 +1,1425 @@
+import crypto from 'node:crypto';
+import { ObjectId, type Db } from 'mongodb';
+import {
+  DEFAULT_EVERYONE_PERMISSIONS,
+  PermissionBits,
+  canConnectVoice,
+  canCreateInvites,
+  canManageChannels,
+  canManageRoles,
+  canManageSpace,
+  canView,
+  hasPermission,
+  isAdministrator,
+  parsePermissions,
+  resolvePermissions,
+  type ChannelOverrideInput,
+} from '@nebron/permissions';
+import {
+  getBansCollection,
+  getCategoriesCollection,
+  getChannelsCollection,
+  getDb,
+  getInvitesCollection,
+  getMembersCollection,
+  getRolesCollection,
+  getSpacesCollection,
+  type BanDocument,
+  type CategoryDocument,
+  type ChannelDocument,
+  type ChannelPermissionOverride,
+  type InviteDocument,
+  type MemberDocument,
+  type RoleDocument,
+  type SpaceDocument,
+} from '../../db/mongo.js';
+import { env } from '../../config/env.js';
+import {
+  BadRequestError,
+  ForbiddenError,
+  GoneError,
+  NotFoundError,
+  ServiceUnavailableError,
+} from '../../utils/errors.js';
+import {
+  SpacesEventPublisher,
+  defaultSpacesEventPublisher,
+} from '../events/publisher.js';
+
+export interface SpaceResponse {
+  id: string;
+  name: string;
+  iconKey: string | null;
+  bannerKey: string | null;
+  description: string | null;
+  ownerId: string;
+  memberCount: number;
+  defaultRoleId: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CategoryResponse {
+  id: string;
+  spaceId: string;
+  name: string;
+  position: number;
+  createdAt: string;
+}
+
+export interface ChannelResponse {
+  id: string;
+  spaceId: string;
+  categoryId: string | null;
+  kind: 'text' | 'voice';
+  name: string;
+  topic: string | null;
+  position: number;
+  conversationId: string | null;
+  permissionOverrides: ChannelPermissionOverride[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RoleResponse {
+  id: string;
+  spaceId: string;
+  name: string;
+  color: string | null;
+  position: number;
+  permissions: string;
+  isDefault: boolean;
+  isManaged: boolean;
+  createdAt: string;
+}
+
+export interface MemberResponse {
+  userId: string;
+  spaceId: string;
+  roles: string[];
+  nickname: string | null;
+  joinedAt: string;
+  timeoutUntil: string | null;
+  isOwner: boolean;
+}
+
+export interface InviteResponse {
+  code: string;
+  spaceId: string;
+  createdBy: string;
+  maxUses: number | null;
+  uses: number;
+  expiresAt: string | null;
+  revokedAt: string | null;
+  createdAt: string;
+}
+
+export interface SpacesServiceConfig {
+  chatUrl?: string;
+  voiceUrl?: string;
+  internalToken?: string;
+}
+
+export class SpacesService {
+  private customDb?: Db;
+  private publisher: SpacesEventPublisher;
+  private chatUrl: string;
+  private voiceUrl: string;
+  private internalToken: string;
+
+  constructor(
+    customDb?: Db,
+    publisher?: SpacesEventPublisher,
+    config?: SpacesServiceConfig
+  ) {
+    this.customDb = customDb;
+    this.publisher = publisher ?? defaultSpacesEventPublisher;
+    this.chatUrl = (config?.chatUrl ?? env.CHAT_URL).replace(/\/$/, '');
+    this.voiceUrl = (config?.voiceUrl ?? env.VOICE_URL).replace(/\/$/, '');
+    this.internalToken = config?.internalToken ?? env.INTERNAL_TOKEN;
+  }
+
+  private get db(): Db {
+    return this.customDb ?? getDb();
+  }
+
+  private spacesCol() {
+    return getSpacesCollection(this.db);
+  }
+  private categoriesCol() {
+    return getCategoriesCollection(this.db);
+  }
+  private channelsCol() {
+    return getChannelsCollection(this.db);
+  }
+  private rolesCol() {
+    return getRolesCollection(this.db);
+  }
+  private membersCol() {
+    return getMembersCollection(this.db);
+  }
+  private bansCol() {
+    return getBansCollection(this.db);
+  }
+  private invitesCol() {
+    return getInvitesCollection(this.db);
+  }
+
+  private parseObjectId(id: string, entity: string): ObjectId {
+    if (!ObjectId.isValid(id) || String(new ObjectId(id)) !== id) {
+      throw new NotFoundError(`${entity} not found`, `${entity.toLowerCase()}_not_found`);
+    }
+    return new ObjectId(id);
+  }
+
+  private formatSpace(doc: SpaceDocument): SpaceResponse {
+    return {
+      id: doc._id.toString(),
+      name: doc.name,
+      iconKey: doc.iconKey ?? null,
+      bannerKey: doc.bannerKey ?? null,
+      description: doc.description ?? null,
+      ownerId: doc.ownerId,
+      memberCount: doc.memberCount ?? 1,
+      defaultRoleId: doc.defaultRoleId,
+      createdAt: (doc.createdAt instanceof Date ? doc.createdAt : new Date(doc.createdAt)).toISOString(),
+      updatedAt: (doc.updatedAt instanceof Date ? doc.updatedAt : new Date(doc.updatedAt)).toISOString(),
+    };
+  }
+
+  private formatCategory(doc: CategoryDocument): CategoryResponse {
+    return {
+      id: doc._id.toString(),
+      spaceId: doc.spaceId,
+      name: doc.name,
+      position: doc.position,
+      createdAt: (doc.createdAt instanceof Date ? doc.createdAt : new Date(doc.createdAt)).toISOString(),
+    };
+  }
+
+  private formatChannel(doc: ChannelDocument): ChannelResponse {
+    return {
+      id: doc._id.toString(),
+      spaceId: doc.spaceId,
+      categoryId: doc.categoryId ?? null,
+      kind: doc.kind,
+      name: doc.name,
+      topic: doc.topic ?? null,
+      position: doc.position,
+      conversationId: doc.conversationId ?? null,
+      permissionOverrides: doc.permissionOverrides ?? [],
+      createdAt: (doc.createdAt instanceof Date ? doc.createdAt : new Date(doc.createdAt)).toISOString(),
+      updatedAt: (doc.updatedAt instanceof Date ? doc.updatedAt : new Date(doc.updatedAt)).toISOString(),
+    };
+  }
+
+  private formatRole(doc: RoleDocument): RoleResponse {
+    return {
+      id: doc._id.toString(),
+      spaceId: doc.spaceId,
+      name: doc.name,
+      color: doc.color ?? null,
+      position: doc.position,
+      permissions: doc.permissions,
+      isDefault: Boolean(doc.isDefault),
+      isManaged: Boolean(doc.isManaged),
+      createdAt: (doc.createdAt instanceof Date ? doc.createdAt : new Date(doc.createdAt)).toISOString(),
+    };
+  }
+
+  private formatMember(doc: MemberDocument, ownerId: string): MemberResponse {
+    return {
+      userId: doc.userId,
+      spaceId: doc.spaceId,
+      roles: doc.roles ?? [],
+      nickname: doc.nickname ?? null,
+      joinedAt: (doc.joinedAt instanceof Date ? doc.joinedAt : new Date(doc.joinedAt)).toISOString(),
+      timeoutUntil: doc.timeoutUntil
+        ? (doc.timeoutUntil instanceof Date ? doc.timeoutUntil : new Date(doc.timeoutUntil)).toISOString()
+        : null,
+      isOwner: doc.userId === ownerId,
+    };
+  }
+
+  private formatInvite(doc: InviteDocument): InviteResponse {
+    return {
+      code: doc.code,
+      spaceId: doc.spaceId,
+      createdBy: doc.createdBy,
+      maxUses: doc.maxUses ?? null,
+      uses: doc.uses ?? 0,
+      expiresAt: doc.expiresAt
+        ? (doc.expiresAt instanceof Date ? doc.expiresAt : new Date(doc.expiresAt)).toISOString()
+        : null,
+      revokedAt: doc.revokedAt
+        ? (doc.revokedAt instanceof Date ? doc.revokedAt : new Date(doc.revokedAt)).toISOString()
+        : null,
+      createdAt: (doc.createdAt instanceof Date ? doc.createdAt : new Date(doc.createdAt)).toISOString(),
+    };
+  }
+
+  private async provisionChatChannel(
+    spaceId: string,
+    channelId: string,
+    name: string
+  ): Promise<string> {
+    let res: Response;
+    try {
+      res = await fetch(`${this.chatUrl}/internal/channels`, {
+        method: 'POST',
+        headers: {
+          'x-internal-token': this.internalToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ spaceId, channelId, name }),
+        signal: AbortSignal.timeout(4000),
+      });
+    } catch {
+      throw new ServiceUnavailableError(
+        'Chat service unavailable while provisioning text channel',
+        'chat_service_unavailable'
+      );
+    }
+
+    if (!res.ok) {
+      throw new ServiceUnavailableError(
+        `Chat service returned HTTP ${res.status} while provisioning text channel`,
+        'chat_service_unavailable'
+      );
+    }
+
+    const body = (await res.json()) as { conversationId?: string; data?: { id?: string } };
+    const conversationId = body.conversationId || body.data?.id;
+    if (!conversationId) {
+      throw new ServiceUnavailableError(
+        'Chat service response missing conversationId',
+        'chat_service_unavailable'
+      );
+    }
+    return conversationId;
+  }
+
+  private async requireSpace(spaceId: string): Promise<SpaceDocument> {
+    const oid = this.parseObjectId(spaceId, 'Space');
+    const space = await this.spacesCol().findOne({ _id: oid });
+    if (!space) {
+      throw new NotFoundError('Space not found', 'space_not_found');
+    }
+    return space;
+  }
+
+  private async getHighestRolePosition(
+    space: SpaceDocument,
+    member: MemberDocument,
+    spaceRoles: RoleDocument[]
+  ): Promise<number> {
+    if (member.userId === space.ownerId) {
+      return Number.MAX_SAFE_INTEGER;
+    }
+    let maxPos = 0;
+    const assigned = new Set(member.roles);
+    for (const r of spaceRoles) {
+      if (assigned.has(r._id.toString()) && r.position > maxPos) {
+        maxPos = r.position;
+      }
+    }
+    return maxPos;
+  }
+
+  async resolveEffectivePermissions(
+    spaceId: string,
+    userId: string,
+    channelId?: string
+  ): Promise<{
+    isMember: boolean;
+    isOwner: boolean;
+    permissions: bigint;
+    space: SpaceDocument;
+    member: MemberDocument | null;
+    roles: RoleDocument[];
+    memberRoles: RoleDocument[];
+    channel: ChannelDocument | null;
+  }> {
+    const space = await this.requireSpace(spaceId);
+    const member = await this.membersCol().findOne({ spaceId, userId });
+    const roles = await this.rolesCol().find({ spaceId }).sort({ position: 1 }).toArray();
+
+    let channel: ChannelDocument | null = null;
+    if (channelId) {
+      const chOid = this.parseObjectId(channelId, 'Channel');
+      channel = await this.channelsCol().findOne({ _id: chOid, spaceId });
+      if (!channel) {
+        throw new NotFoundError('Channel not found', 'channel_not_found');
+      }
+    }
+
+    const isOwner = space.ownerId === userId;
+    if (!member && !isOwner) {
+      return {
+        isMember: false,
+        isOwner: false,
+        permissions: 0n,
+        space,
+        member: null,
+        roles,
+        memberRoles: [],
+        channel,
+      };
+    }
+
+    const assignedSet = new Set(member?.roles ?? []);
+    const memberRoles = roles.filter((r) => r.isDefault || assignedSet.has(r._id.toString()));
+    const memberRoleIds = new Set(memberRoles.map((r) => r._id.toString()));
+
+    let channelOverridesByRole: ChannelOverrideInput[] | undefined;
+    let memberOverride: ChannelOverrideInput | null = null;
+
+    if (channel && Array.isArray(channel.permissionOverrides)) {
+      const defaultRoleId = space.defaultRoleId;
+      channelOverridesByRole = channel.permissionOverrides
+        .filter((o) => o.targetType === 'role' && memberRoleIds.has(o.targetId))
+        .map((o) => ({
+          targetType: 'role' as const,
+          targetId: o.targetId,
+          isDefault: o.targetId === defaultRoleId,
+          allow: o.allow,
+          deny: o.deny,
+        }));
+
+      const memberOw = channel.permissionOverrides.find(
+        (o) => o.targetType === 'member' && o.targetId === userId
+      );
+      if (memberOw) {
+        memberOverride = {
+          targetType: 'member',
+          targetId: userId,
+          allow: memberOw.allow,
+          deny: memberOw.deny,
+        };
+      }
+    }
+
+    const permissions = resolvePermissions({
+      isOwner,
+      roles: memberRoles.map((r) => ({
+        id: r._id.toString(),
+        permissions: r.permissions,
+        isDefault: r.isDefault,
+      })),
+      channelOverridesByRole,
+      memberOverride,
+    });
+
+    return {
+      isMember: true,
+      isOwner,
+      permissions,
+      space,
+      member,
+      roles,
+      memberRoles,
+      channel,
+    };
+  }
+
+  private async requireSpacePermission(
+    spaceId: string,
+    userId: string,
+    check: (perms: bigint) => boolean,
+    errorCode: string = 'missing_permission',
+    errorMsg: string = 'You do not have permission to perform this action'
+  ) {
+    const resolved = await this.resolveEffectivePermissions(spaceId, userId);
+    if (!resolved.isMember) {
+      throw new ForbiddenError('You are not a member of this space', 'not_a_member');
+    }
+    if (!check(resolved.permissions)) {
+      throw new ForbiddenError(errorMsg, errorCode);
+    }
+    return resolved;
+  }
+
+  async createSpace(
+    ownerId: string,
+    input: { name: string; description?: string | null }
+  ): Promise<{
+    space: SpaceResponse;
+    categories: CategoryResponse[];
+    channels: ChannelResponse[];
+    roles: RoleResponse[];
+    myPermissions: string;
+  }> {
+    const now = new Date();
+    const spaceOid = new ObjectId();
+    const spaceId = spaceOid.toString();
+    const defaultRoleOid = new ObjectId();
+    const defaultRoleId = defaultRoleOid.toString();
+    const textCatOid = new ObjectId();
+    const voiceCatOid = new ObjectId();
+    const textChanOid = new ObjectId();
+    const voiceChanOid = new ObjectId();
+
+    const conversationId = await this.provisionChatChannel(spaceId, textChanOid.toString(), 'general');
+
+    const spaceDoc: SpaceDocument = {
+      _id: spaceOid,
+      name: input.name,
+      iconKey: null,
+      bannerKey: null,
+      description: input.description || null,
+      ownerId,
+      memberCount: 1,
+      defaultRoleId,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const defaultRoleDoc: RoleDocument = {
+      _id: defaultRoleOid,
+      spaceId,
+      name: '@everyone',
+      color: null,
+      position: 0,
+      permissions: DEFAULT_EVERYONE_PERMISSIONS.toString(),
+      isDefault: true,
+      isManaged: false,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const textCatDoc: CategoryDocument = {
+      _id: textCatOid,
+      spaceId,
+      name: 'Text Channels',
+      position: 0,
+      createdAt: now,
+    };
+
+    const voiceCatDoc: CategoryDocument = {
+      _id: voiceCatOid,
+      spaceId,
+      name: 'Voice Channels',
+      position: 1,
+      createdAt: now,
+    };
+
+    const textChanDoc: ChannelDocument = {
+      _id: textChanOid,
+      spaceId,
+      categoryId: textCatOid.toString(),
+      kind: 'text',
+      name: 'general',
+      topic: null,
+      position: 0,
+      conversationId,
+      permissionOverrides: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const voiceChanDoc: ChannelDocument = {
+      _id: voiceChanOid,
+      spaceId,
+      categoryId: voiceCatOid.toString(),
+      kind: 'voice',
+      name: 'General',
+      topic: null,
+      position: 0,
+      conversationId: null,
+      permissionOverrides: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const ownerMemberDoc: MemberDocument = {
+      spaceId,
+      userId: ownerId,
+      roles: [],
+      nickname: null,
+      joinedAt: now,
+      timeoutUntil: null,
+    };
+
+    await this.spacesCol().insertOne(spaceDoc as any);
+    await this.rolesCol().insertOne(defaultRoleDoc as any);
+    await this.categoriesCol().insertMany([textCatDoc as any, voiceCatDoc as any]);
+    await this.channelsCol().insertMany([textChanDoc as any, voiceChanDoc as any]);
+    await this.membersCol().insertOne(ownerMemberDoc as any);
+
+    await this.publisher.publishSpaceCreated(spaceId, ownerId, input.name);
+
+    const { permissions } = await this.resolveEffectivePermissions(spaceId, ownerId);
+
+    return {
+      space: this.formatSpace(spaceDoc),
+      categories: [this.formatCategory(textCatDoc), this.formatCategory(voiceCatDoc)],
+      channels: [this.formatChannel(textChanDoc), this.formatChannel(voiceChanDoc)],
+      roles: [this.formatRole(defaultRoleDoc)],
+      myPermissions: permissions.toString(),
+    };
+  }
+
+  async listMySpaces(userId: string): Promise<SpaceResponse[]> {
+    const memberships = await this.membersCol().find({ userId }).toArray();
+    if (memberships.length === 0) return [];
+    const spaceOids = memberships
+      .map((m) => (ObjectId.isValid(m.spaceId) ? new ObjectId(m.spaceId) : null))
+      .filter((id): id is ObjectId => id !== null);
+    if (spaceOids.length === 0) return [];
+
+    const docs = await this.spacesCol()
+      .find({ _id: { $in: spaceOids } })
+      .sort({ createdAt: -1 })
+      .toArray();
+    return docs.map((d) => this.formatSpace(d));
+  }
+
+  async getSpaceDetail(spaceId: string, viewerId: string) {
+    const resolved = await this.resolveEffectivePermissions(spaceId, viewerId);
+    if (!resolved.isMember) {
+      throw new ForbiddenError('You are not a member of this space', 'not_a_member');
+    }
+
+    const [categories, channels] = await Promise.all([
+      this.categoriesCol().find({ spaceId }).sort({ position: 1 }).toArray(),
+      this.channelsCol().find({ spaceId }).sort({ position: 1 }).toArray(),
+    ]);
+
+    const visibleChannels: ChannelDocument[] = [];
+    for (const ch of channels) {
+      const chRes = await this.resolveEffectivePermissions(spaceId, viewerId, ch._id.toString());
+      if (canView(chRes.permissions)) {
+        visibleChannels.push(ch);
+      }
+    }
+
+    return {
+      space: this.formatSpace(resolved.space),
+      categories: categories.map((c) => this.formatCategory(c)),
+      channels: visibleChannels.map((ch) => this.formatChannel(ch)),
+      roles: resolved.roles.map((r) => this.formatRole(r)),
+      myRoles: resolved.memberRoles.map((r) => this.formatRole(r)),
+      myPermissions: resolved.permissions.toString(),
+      isOwner: resolved.isOwner,
+    };
+  }
+
+  async editSpace(
+    spaceId: string,
+    actorId: string,
+    input: { name?: string; description?: string | null; iconKey?: string | null; bannerKey?: string | null }
+  ): Promise<SpaceResponse> {
+    await this.requireSpacePermission(spaceId, actorId, canManageSpace);
+
+    const update: Record<string, any> = { updatedAt: new Date() };
+    if (input.name !== undefined) update.name = input.name;
+    if (input.description !== undefined) update.description = input.description;
+    if (input.iconKey !== undefined) update.iconKey = input.iconKey;
+    if (input.bannerKey !== undefined) update.bannerKey = input.bannerKey;
+
+    const oid = this.parseObjectId(spaceId, 'Space');
+    const updated = await this.spacesCol().findOneAndUpdate(
+      { _id: oid },
+      { $set: update },
+      { returnDocument: 'after' }
+    );
+    if (!updated) {
+      throw new NotFoundError('Space not found', 'space_not_found');
+    }
+
+    await this.publisher.publishSpaceUpdated(spaceId, actorId);
+    return this.formatSpace(updated);
+  }
+
+  async deleteSpace(spaceId: string, actorId: string): Promise<void> {
+    const space = await this.requireSpace(spaceId);
+    if (space.ownerId !== actorId) {
+      throw new ForbiddenError('Only the space owner can delete this space', 'not_space_owner');
+    }
+
+    const oid = this.parseObjectId(spaceId, 'Space');
+    await Promise.all([
+      this.spacesCol().deleteOne({ _id: oid }),
+      this.categoriesCol().deleteMany({ spaceId }),
+      this.channelsCol().deleteMany({ spaceId }),
+      this.rolesCol().deleteMany({ spaceId }),
+      this.membersCol().deleteMany({ spaceId }),
+      this.bansCol().deleteMany({ spaceId }),
+      this.invitesCol().deleteMany({ spaceId }),
+    ]);
+
+    await this.publisher.publishSpaceDeleted(spaceId, actorId);
+  }
+
+  async createInvite(
+    spaceId: string,
+    actorId: string,
+    input: { maxUses?: number | null; expiresInHours?: number | null }
+  ): Promise<InviteResponse> {
+    await this.requireSpacePermission(spaceId, actorId, canCreateInvites);
+
+    const code = crypto.randomBytes(6).toString('base64url');
+    const now = new Date();
+    const expiresAt =
+      input.expiresInHours !== undefined && input.expiresInHours !== null
+        ? new Date(now.getTime() + input.expiresInHours * 3600 * 1000)
+        : null;
+
+    const doc: InviteDocument = {
+      spaceId,
+      code,
+      createdBy: actorId,
+      maxUses: input.maxUses ?? null,
+      uses: 0,
+      expiresAt,
+      revokedAt: null,
+      createdAt: now,
+    };
+
+    await this.invitesCol().insertOne(doc as any);
+    return this.formatInvite(doc);
+  }
+
+  async listInvites(spaceId: string, actorId: string): Promise<InviteResponse[]> {
+    await this.requireSpacePermission(spaceId, actorId, canManageSpace);
+    const docs = await this.invitesCol().find({ spaceId }).sort({ createdAt: -1 }).toArray();
+    return docs.map((d) => this.formatInvite(d));
+  }
+
+  async revokeInvite(spaceId: string, actorId: string, code: string): Promise<void> {
+    await this.requireSpacePermission(spaceId, actorId, canCreateInvites);
+    const res = await this.invitesCol().updateOne(
+      { spaceId, code, revokedAt: null },
+      { $set: { revokedAt: new Date() } }
+    );
+    if (res.matchedCount === 0) {
+      throw new NotFoundError('Invite not found', 'invite_not_found');
+    }
+  }
+
+  async joinViaInvite(
+    code: string,
+    userId: string
+  ): Promise<{ space: SpaceResponse; alreadyMember: boolean }> {
+    const invite = await this.invitesCol().findOne({ code });
+    if (!invite) {
+      throw new NotFoundError('Invite not found', 'invite_not_found');
+    }
+    if (invite.revokedAt) {
+      throw new GoneError('Invite has been revoked', 'invite_revoked');
+    }
+    if (invite.expiresAt && new Date(invite.expiresAt) <= new Date()) {
+      throw new GoneError('Invite has expired', 'invite_expired');
+    }
+
+    const space = await this.requireSpace(invite.spaceId);
+
+    const ban = await this.bansCol().findOne({ spaceId: invite.spaceId, userId });
+    if (ban) {
+      throw new ForbiddenError('You are banned from this space', 'space_banned', {
+        reason: ban.reason ?? null,
+      });
+    }
+
+    const existingMember = await this.membersCol().findOne({
+      spaceId: invite.spaceId,
+      userId,
+    });
+    if (existingMember) {
+      return { space: this.formatSpace(space), alreadyMember: true };
+    }
+
+    if (invite.maxUses !== null && invite.uses >= invite.maxUses) {
+      throw new GoneError('Invite has reached its maximum number of uses', 'invite_exhausted');
+    }
+
+    // Atomically consume an invite use respecting maxUses
+    const useUpdate = await this.invitesCol().updateOne(
+      {
+        code,
+        revokedAt: null,
+        $or: [{ maxUses: null }, { $expr: { $lt: ['$uses', '$maxUses'] } }],
+      },
+      { $inc: { uses: 1 } }
+    );
+    if (useUpdate.modifiedCount === 0) {
+      throw new GoneError('Invite is no longer valid or max uses reached', 'invite_exhausted');
+    }
+
+    const now = new Date();
+    await this.membersCol().updateOne(
+      { spaceId: invite.spaceId, userId },
+      {
+        $setOnInsert: {
+          spaceId: invite.spaceId,
+          userId,
+          roles: [],
+          nickname: null,
+          joinedAt: now,
+          timeoutUntil: null,
+        },
+      },
+      { upsert: true }
+    );
+
+    const updatedSpace = await this.spacesCol().findOneAndUpdate(
+      { _id: space._id },
+      { $inc: { memberCount: 1 }, $set: { updatedAt: now } },
+      { returnDocument: 'after' }
+    );
+
+    await this.publisher.publishMemberAdded(invite.spaceId, userId, invite.createdBy);
+
+    return {
+      space: this.formatSpace(updatedSpace ?? space),
+      alreadyMember: false,
+    };
+  }
+
+  async kickMember(spaceId: string, actorId: string, targetUserId: string): Promise<void> {
+    const resolved = await this.resolveEffectivePermissions(spaceId, actorId);
+    if (!resolved.isMember) {
+      throw new ForbiddenError('You are not a member of this space', 'not_a_member');
+    }
+
+    const isSelfLeave = actorId === targetUserId;
+    if (isSelfLeave && resolved.space.ownerId === actorId) {
+      throw new BadRequestError('Space owner cannot leave; delete or transfer ownership instead', 'owner_cannot_leave');
+    }
+
+    if (!isSelfLeave) {
+      if (targetUserId === resolved.space.ownerId) {
+        throw new ForbiddenError('Space owner cannot be kicked', 'cannot_kick_owner');
+      }
+      if (!hasPermission(resolved.permissions, PermissionBits.KICK_MEMBERS)) {
+        throw new ForbiddenError('Missing KICK_MEMBERS permission', 'missing_permission');
+      }
+    }
+
+    const targetMember = await this.membersCol().findOne({ spaceId, userId: targetUserId });
+    if (!targetMember) {
+      throw new NotFoundError('Member not found', 'member_not_found');
+    }
+
+    if (!isSelfLeave && !resolved.isOwner) {
+      const actorPos = await this.getHighestRolePosition(resolved.space, resolved.member!, resolved.roles);
+      const targetPos = await this.getHighestRolePosition(resolved.space, targetMember, resolved.roles);
+      if (targetPos >= actorPos) {
+        throw new ForbiddenError('Cannot kick member with equal or higher role', 'insufficient_role_hierarchy');
+      }
+    }
+
+    await this.membersCol().deleteOne({ spaceId, userId: targetUserId });
+    await this.spacesCol().updateOne(
+      { _id: resolved.space._id, memberCount: { $gt: 0 } },
+      { $inc: { memberCount: -1 }, $set: { updatedAt: new Date() } }
+    );
+
+    await this.publisher.publishMemberRemoved(spaceId, targetUserId, actorId);
+  }
+
+  async banMember(
+    spaceId: string,
+    actorId: string,
+    targetUserId: string,
+    reason?: string | null
+  ): Promise<void> {
+    const resolved = await this.requireSpacePermission(
+      spaceId,
+      actorId,
+      (p) => hasPermission(p, PermissionBits.BAN_MEMBERS),
+      'missing_permission',
+      'Missing BAN_MEMBERS permission'
+    );
+
+    if (targetUserId === actorId) {
+      throw new BadRequestError('Cannot ban yourself', 'cannot_ban_self');
+    }
+    if (targetUserId === resolved.space.ownerId) {
+      throw new ForbiddenError('Space owner cannot be banned', 'cannot_ban_owner');
+    }
+
+    const targetMember = await this.membersCol().findOne({ spaceId, userId: targetUserId });
+    if (targetMember && !resolved.isOwner) {
+      const actorPos = await this.getHighestRolePosition(resolved.space, resolved.member!, resolved.roles);
+      const targetPos = await this.getHighestRolePosition(resolved.space, targetMember, resolved.roles);
+      if (targetPos >= actorPos) {
+        throw new ForbiddenError('Cannot ban member with equal or higher role', 'insufficient_role_hierarchy');
+      }
+    }
+
+    const now = new Date();
+    await this.bansCol().updateOne(
+      { spaceId, userId: targetUserId },
+      {
+        $set: {
+          spaceId,
+          userId: targetUserId,
+          bannedBy: actorId,
+          reason: reason ?? null,
+          createdAt: now,
+        },
+      },
+      { upsert: true }
+    );
+
+    if (targetMember) {
+      await this.membersCol().deleteOne({ spaceId, userId: targetUserId });
+      await this.spacesCol().updateOne(
+        { _id: resolved.space._id, memberCount: { $gt: 0 } },
+        { $inc: { memberCount: -1 }, $set: { updatedAt: now } }
+      );
+    }
+
+    await this.publisher.publishMemberRemoved(spaceId, targetUserId, actorId);
+  }
+
+  async unbanMember(spaceId: string, actorId: string, targetUserId: string): Promise<void> {
+    await this.requireSpacePermission(
+      spaceId,
+      actorId,
+      (p) => hasPermission(p, PermissionBits.BAN_MEMBERS),
+      'missing_permission',
+      'Missing BAN_MEMBERS permission'
+    );
+
+    const res = await this.bansCol().deleteOne({ spaceId, userId: targetUserId });
+    if (res.deletedCount === 0) {
+      throw new NotFoundError('Ban record not found', 'ban_not_found');
+    }
+  }
+
+  async listBans(spaceId: string, actorId: string): Promise<BanDocument[]> {
+    await this.requireSpacePermission(
+      spaceId,
+      actorId,
+      (p) => hasPermission(p, PermissionBits.BAN_MEMBERS),
+      'missing_permission',
+      'Missing BAN_MEMBERS permission'
+    );
+    return this.bansCol().find({ spaceId }).sort({ createdAt: -1 }).toArray();
+  }
+
+  async listMembers(
+    spaceId: string,
+    actorId: string,
+    limit: number = 50,
+    before?: string
+  ): Promise<{ members: MemberResponse[]; nextCursor: string | null }> {
+    const resolved = await this.resolveEffectivePermissions(spaceId, actorId);
+    if (!resolved.isMember) {
+      throw new ForbiddenError('You are not a member of this space', 'not_a_member');
+    }
+
+    const query: Record<string, any> = { spaceId };
+    if (before) {
+      query.joinedAt = { $lt: new Date(before) };
+    }
+
+    const docs = await this.membersCol()
+      .find(query)
+      .sort({ joinedAt: -1 })
+      .limit(limit + 1)
+      .toArray();
+
+    const hasMore = docs.length > limit;
+    const pageDocs = hasMore ? docs.slice(0, limit) : docs;
+    const nextCursor =
+      hasMore && pageDocs[pageDocs.length - 1]
+        ? new Date(pageDocs[pageDocs.length - 1].joinedAt).toISOString()
+        : null;
+
+    return {
+      members: pageDocs.map((m) => this.formatMember(m, resolved.space.ownerId)),
+      nextCursor,
+    };
+  }
+
+  async listRoles(spaceId: string, actorId: string): Promise<RoleResponse[]> {
+    const resolved = await this.resolveEffectivePermissions(spaceId, actorId);
+    if (!resolved.isMember) {
+      throw new ForbiddenError('You are not a member of this space', 'not_a_member');
+    }
+    return resolved.roles.map((r) => this.formatRole(r));
+  }
+
+  async createRole(
+    spaceId: string,
+    actorId: string,
+    input: { name: string; color?: string | null; permissions: string; position?: number }
+  ): Promise<RoleResponse> {
+    const resolved = await this.requireSpacePermission(
+      spaceId,
+      actorId,
+      canManageRoles,
+      'missing_permission',
+      'Missing MANAGE_ROLES permission'
+    );
+
+    const requestedPerms = parsePermissions(input.permissions);
+    if (isAdministrator(requestedPerms) && !resolved.isOwner && !isAdministrator(resolved.permissions)) {
+      throw new ForbiddenError('Only owner or administrators can grant ADMINISTRATOR', 'requires_administrator');
+    }
+
+    const highestExisting = resolved.roles.reduce((max, r) => Math.max(max, r.position), 0);
+    const pos = input.position ?? highestExisting + 1;
+
+    if (!resolved.isOwner) {
+      const actorPos = await this.getHighestRolePosition(resolved.space, resolved.member!, resolved.roles);
+      if (pos >= actorPos && !isAdministrator(resolved.permissions)) {
+        // Clamp new role position below actor if position wasn't explicitly forbidden, or reject explicit high pos
+        if (input.position !== undefined) {
+          throw new ForbiddenError('Cannot create role with position >= your highest role', 'insufficient_role_hierarchy');
+        }
+      }
+    }
+
+    const now = new Date();
+    const doc: RoleDocument = {
+      _id: new ObjectId(),
+      spaceId,
+      name: input.name,
+      color: input.color ?? null,
+      position: pos,
+      permissions: requestedPerms.toString(),
+      isDefault: false,
+      isManaged: false,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    await this.rolesCol().insertOne(doc as any);
+    await this.publisher.publishRoleChanged(spaceId, doc._id.toString(), actorId);
+    return this.formatRole(doc);
+  }
+
+  async editRole(
+    spaceId: string,
+    actorId: string,
+    roleId: string,
+    input: { name?: string; color?: string | null; permissions?: string; position?: number }
+  ): Promise<RoleResponse> {
+    const resolved = await this.requireSpacePermission(
+      spaceId,
+      actorId,
+      canManageRoles,
+      'missing_permission',
+      'Missing MANAGE_ROLES permission'
+    );
+
+    const roleOid = this.parseObjectId(roleId, 'Role');
+    const role = resolved.roles.find((r) => r._id.toString() === roleId);
+    if (!role) {
+      throw new NotFoundError('Role not found', 'role_not_found');
+    }
+
+    if (!resolved.isOwner && !role.isDefault) {
+      const actorPos = await this.getHighestRolePosition(resolved.space, resolved.member!, resolved.roles);
+      if (role.position >= actorPos && !isAdministrator(resolved.permissions)) {
+        throw new ForbiddenError('Cannot modify role at or above your highest role', 'insufficient_role_hierarchy');
+      }
+      if (input.position !== undefined && input.position >= actorPos && !isAdministrator(resolved.permissions)) {
+        throw new ForbiddenError('Cannot move role to or above your highest role', 'insufficient_role_hierarchy');
+      }
+    }
+
+    if (role.isDefault && input.position !== undefined && input.position !== 0) {
+      throw new BadRequestError('Cannot change position of @everyone default role', 'invalid_role_position');
+    }
+
+    if (input.permissions !== undefined) {
+      const nextPerms = parsePermissions(input.permissions);
+      if (isAdministrator(nextPerms) && !resolved.isOwner && !isAdministrator(resolved.permissions)) {
+        throw new ForbiddenError('Only owner or administrators can grant ADMINISTRATOR', 'requires_administrator');
+      }
+    }
+
+    const update: Record<string, any> = { updatedAt: new Date() };
+    if (input.name !== undefined && !role.isDefault) update.name = input.name;
+    if (input.color !== undefined) update.color = input.color;
+    if (input.permissions !== undefined) update.permissions = parsePermissions(input.permissions).toString();
+    if (input.position !== undefined && !role.isDefault) update.position = input.position;
+
+    const updated = await this.rolesCol().findOneAndUpdate(
+      { _id: roleOid, spaceId },
+      { $set: update },
+      { returnDocument: 'after' }
+    );
+    if (!updated) {
+      throw new NotFoundError('Role not found', 'role_not_found');
+    }
+
+    await this.publisher.publishRoleChanged(spaceId, roleId, actorId);
+    return this.formatRole(updated);
+  }
+
+  async deleteRole(spaceId: string, actorId: string, roleId: string): Promise<void> {
+    const resolved = await this.requireSpacePermission(
+      spaceId,
+      actorId,
+      canManageRoles,
+      'missing_permission',
+      'Missing MANAGE_ROLES permission'
+    );
+
+    const roleOid = this.parseObjectId(roleId, 'Role');
+    const role = resolved.roles.find((r) => r._id.toString() === roleId);
+    if (!role) {
+      throw new NotFoundError('Role not found', 'role_not_found');
+    }
+    if (role.isDefault) {
+      throw new BadRequestError('Cannot delete @everyone default role', 'cannot_delete_default_role');
+    }
+    if (!resolved.isOwner) {
+      const actorPos = await this.getHighestRolePosition(resolved.space, resolved.member!, resolved.roles);
+      if (role.position >= actorPos && !isAdministrator(resolved.permissions)) {
+        throw new ForbiddenError('Cannot delete role at or above your highest role', 'insufficient_role_hierarchy');
+      }
+    }
+
+    await this.rolesCol().deleteOne({ _id: roleOid, spaceId });
+    await this.membersCol().updateMany({ spaceId }, { $pull: { roles: roleId } as any });
+    await this.publisher.publishRoleChanged(spaceId, roleId, actorId);
+  }
+
+  async assignMemberRoles(
+    spaceId: string,
+    actorId: string,
+    targetUserId: string,
+    roleIds: string[]
+  ): Promise<MemberResponse> {
+    const resolved = await this.requireSpacePermission(
+      spaceId,
+      actorId,
+      canManageRoles,
+      'missing_permission',
+      'Missing MANAGE_ROLES permission'
+    );
+
+    const targetMember = await this.membersCol().findOne({ spaceId, userId: targetUserId });
+    if (!targetMember) {
+      throw new NotFoundError('Member not found', 'member_not_found');
+    }
+
+    if (!resolved.isOwner && !isAdministrator(resolved.permissions)) {
+      if (targetUserId === resolved.space.ownerId) {
+        throw new ForbiddenError('Cannot modify owner roles', 'cannot_modify_owner');
+      }
+      const actorPos = await this.getHighestRolePosition(resolved.space, resolved.member!, resolved.roles);
+      const targetPos = await this.getHighestRolePosition(resolved.space, targetMember, resolved.roles);
+      if (targetUserId !== actorId && targetPos >= actorPos) {
+        throw new ForbiddenError(
+          'Cannot modify roles of a member with an equal or higher role',
+          'insufficient_role_hierarchy'
+        );
+      }
+    }
+
+    const uniqueRoleIds = Array.from(new Set(roleIds)).filter((rid) => rid !== resolved.space.defaultRoleId);
+    const roleMap = new Map(resolved.roles.map((r) => [r._id.toString(), r]));
+
+    for (const rid of uniqueRoleIds) {
+      const role = roleMap.get(rid);
+      if (!role) {
+        throw new BadRequestError(`Role ${rid} does not belong to this space`, 'invalid_role');
+      }
+      if (!resolved.isOwner) {
+        const actorPos = await this.getHighestRolePosition(resolved.space, resolved.member!, resolved.roles);
+        if (role.position >= actorPos && !isAdministrator(resolved.permissions)) {
+          throw new ForbiddenError('Cannot assign role at or above your highest role', 'insufficient_role_hierarchy');
+        }
+      }
+    }
+
+    const updated = await this.membersCol().findOneAndUpdate(
+      { spaceId, userId: targetUserId },
+      { $set: { roles: uniqueRoleIds } },
+      { returnDocument: 'after' }
+    );
+    if (!updated) {
+      throw new NotFoundError('Member not found', 'member_not_found');
+    }
+
+    await this.publisher.publishMemberRolesChanged(spaceId, targetUserId, actorId);
+    return this.formatMember(updated, resolved.space.ownerId);
+  }
+
+  async listChannels(spaceId: string, actorId: string): Promise<ChannelResponse[]> {
+    const resolved = await this.resolveEffectivePermissions(spaceId, actorId);
+    if (!resolved.isMember) {
+      throw new ForbiddenError('You are not a member of this space', 'not_a_member');
+    }
+
+    const channels = await this.channelsCol().find({ spaceId }).sort({ position: 1 }).toArray();
+    const visible: ChannelResponse[] = [];
+    for (const ch of channels) {
+      const chRes = await this.resolveEffectivePermissions(spaceId, actorId, ch._id.toString());
+      if (canView(chRes.permissions)) {
+        visible.push(this.formatChannel(ch));
+      }
+    }
+    return visible;
+  }
+
+  async createChannel(
+    spaceId: string,
+    actorId: string,
+    input: {
+      name: string;
+      kind: 'text' | 'voice';
+      categoryId?: string | null;
+      topic?: string | null;
+      position?: number;
+      permissionOverrides?: ChannelPermissionOverride[];
+    }
+  ): Promise<ChannelResponse> {
+    await this.requireSpacePermission(
+      spaceId,
+      actorId,
+      canManageChannels,
+      'missing_permission',
+      'Missing MANAGE_CHANNELS permission'
+    );
+
+    if (input.categoryId) {
+      const catOid = this.parseObjectId(input.categoryId, 'Category');
+      const cat = await this.categoriesCol().findOne({ _id: catOid, spaceId });
+      if (!cat) {
+        throw new BadRequestError('Category does not belong to this space', 'invalid_category');
+      }
+    }
+
+    const channelOid = new ObjectId();
+    const channelId = channelOid.toString();
+
+    let conversationId: string | null = null;
+    if (input.kind === 'text') {
+      conversationId = await this.provisionChatChannel(spaceId, channelId, input.name);
+    }
+
+    const existingCount = await this.channelsCol().countDocuments({ spaceId });
+    const now = new Date();
+    const doc: ChannelDocument = {
+      _id: channelOid,
+      spaceId,
+      categoryId: input.categoryId ?? null,
+      kind: input.kind,
+      name: input.name,
+      topic: input.topic ?? null,
+      position: input.position ?? existingCount,
+      conversationId,
+      permissionOverrides: input.permissionOverrides ?? [],
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    await this.channelsCol().insertOne(doc as any);
+    await this.publisher.publishChannelCreated(spaceId, channelId, input.kind, input.name);
+    return this.formatChannel(doc);
+  }
+
+  async editChannel(
+    spaceId: string,
+    actorId: string,
+    channelId: string,
+    input: {
+      name?: string;
+      topic?: string | null;
+      categoryId?: string | null;
+      position?: number;
+      permissionOverrides?: ChannelPermissionOverride[];
+    }
+  ): Promise<ChannelResponse> {
+    const permsNeeded =
+      input.permissionOverrides !== undefined
+        ? (p: bigint) => canManageChannels(p) || canManageRoles(p)
+        : canManageChannels;
+
+    await this.requireSpacePermission(
+      spaceId,
+      actorId,
+      permsNeeded,
+      'missing_permission',
+      'Missing MANAGE_CHANNELS permission'
+    );
+
+    const chOid = this.parseObjectId(channelId, 'Channel');
+    if (input.categoryId) {
+      const catOid = this.parseObjectId(input.categoryId, 'Category');
+      const cat = await this.categoriesCol().findOne({ _id: catOid, spaceId });
+      if (!cat) {
+        throw new BadRequestError('Category does not belong to this space', 'invalid_category');
+      }
+    }
+
+    const update: Record<string, any> = { updatedAt: new Date() };
+    if (input.name !== undefined) update.name = input.name;
+    if (input.topic !== undefined) update.topic = input.topic;
+    if (input.categoryId !== undefined) update.categoryId = input.categoryId;
+    if (input.position !== undefined) update.position = input.position;
+    if (input.permissionOverrides !== undefined) update.permissionOverrides = input.permissionOverrides;
+
+    const updated = await this.channelsCol().findOneAndUpdate(
+      { _id: chOid, spaceId },
+      { $set: update },
+      { returnDocument: 'after' }
+    );
+    if (!updated) {
+      throw new NotFoundError('Channel not found', 'channel_not_found');
+    }
+
+    if (input.permissionOverrides !== undefined) {
+      await this.publisher.publishChannelPermissionsChanged(spaceId, channelId, actorId);
+    } else {
+      await this.publisher.publishChannelUpdated(spaceId, channelId, actorId);
+    }
+
+    return this.formatChannel(updated);
+  }
+
+  async deleteChannel(spaceId: string, actorId: string, channelId: string): Promise<void> {
+    await this.requireSpacePermission(
+      spaceId,
+      actorId,
+      canManageChannels,
+      'missing_permission',
+      'Missing MANAGE_CHANNELS permission'
+    );
+
+    const chOid = this.parseObjectId(channelId, 'Channel');
+    const res = await this.channelsCol().deleteOne({ _id: chOid, spaceId });
+    if (res.deletedCount === 0) {
+      throw new NotFoundError('Channel not found', 'channel_not_found');
+    }
+
+    await this.publisher.publishChannelDeleted(spaceId, channelId, actorId);
+  }
+
+  async createCategory(
+    spaceId: string,
+    actorId: string,
+    input: { name: string; position?: number }
+  ): Promise<CategoryResponse> {
+    await this.requireSpacePermission(
+      spaceId,
+      actorId,
+      canManageChannels,
+      'missing_permission',
+      'Missing MANAGE_CHANNELS permission'
+    );
+
+    const existingCount = await this.categoriesCol().countDocuments({ spaceId });
+    const doc: CategoryDocument = {
+      _id: new ObjectId(),
+      spaceId,
+      name: input.name,
+      position: input.position ?? existingCount,
+      createdAt: new Date(),
+    };
+    await this.categoriesCol().insertOne(doc as any);
+    return this.formatCategory(doc);
+  }
+
+  async editCategory(
+    spaceId: string,
+    actorId: string,
+    catId: string,
+    input: { name?: string; position?: number }
+  ): Promise<CategoryResponse> {
+    await this.requireSpacePermission(
+      spaceId,
+      actorId,
+      canManageChannels,
+      'missing_permission',
+      'Missing MANAGE_CHANNELS permission'
+    );
+
+    const catOid = this.parseObjectId(catId, 'Category');
+    const update: Record<string, any> = {};
+    if (input.name !== undefined) update.name = input.name;
+    if (input.position !== undefined) update.position = input.position;
+
+    const updated = await this.categoriesCol().findOneAndUpdate(
+      { _id: catOid, spaceId },
+      { $set: update },
+      { returnDocument: 'after' }
+    );
+    if (!updated) {
+      throw new NotFoundError('Category not found', 'category_not_found');
+    }
+    return this.formatCategory(updated);
+  }
+
+  async deleteCategory(spaceId: string, actorId: string, catId: string): Promise<void> {
+    await this.requireSpacePermission(
+      spaceId,
+      actorId,
+      canManageChannels,
+      'missing_permission',
+      'Missing MANAGE_CHANNELS permission'
+    );
+
+    const catOid = this.parseObjectId(catId, 'Category');
+    const res = await this.categoriesCol().deleteOne({ _id: catOid, spaceId });
+    if (res.deletedCount === 0) {
+      throw new NotFoundError('Category not found', 'category_not_found');
+    }
+    await this.channelsCol().updateMany(
+      { spaceId, categoryId: catId },
+      { $set: { categoryId: null, updatedAt: new Date() } }
+    );
+  }
+
+  async joinVoiceChannel(
+    spaceId: string,
+    channelId: string,
+    userId: string
+  ): Promise<{ token: string; roomName: string; room_name: string; livekitUrl: string }> {
+    const resolved = await this.resolveEffectivePermissions(spaceId, userId, channelId);
+    if (!resolved.isMember) {
+      throw new ForbiddenError('You are not a member of this space', 'not_a_member');
+    }
+    if (!resolved.channel || resolved.channel.kind !== 'voice') {
+      throw new BadRequestError('Channel is not a voice channel', 'not_voice_channel');
+    }
+    if (!canView(resolved.permissions) || !canConnectVoice(resolved.permissions)) {
+      throw new ForbiddenError('Missing CONNECT permission for voice channel', 'missing_permission');
+    }
+
+    let res: Response;
+    try {
+      res = await fetch(
+        `${this.voiceUrl}/internal/spaces/${encodeURIComponent(spaceId)}/channels/${encodeURIComponent(
+          channelId
+        )}/join`,
+        {
+          method: 'POST',
+          headers: {
+            'x-internal-token': this.internalToken,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ userId }),
+          signal: AbortSignal.timeout(4000),
+        }
+      );
+    } catch {
+      throw new ServiceUnavailableError('Voice service unavailable', 'voice_service_unavailable');
+    }
+
+    if (!res.ok) {
+      throw new ServiceUnavailableError(
+        `Voice service returned HTTP ${res.status}`,
+        'voice_service_unavailable'
+      );
+    }
+
+    return (await res.json()) as {
+      token: string;
+      roomName: string;
+      room_name: string;
+      livekitUrl: string;
+    };
+  }
+}
+
+export const defaultSpacesService = new SpacesService();
