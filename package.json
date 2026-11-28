@@ -16,7 +16,7 @@
     "@fastify/helmet": "^13.2.0",
     "@fastify/swagger": "^9.9.5",
     "@fastify/swagger-ui": "^6.1.4",
-    "@nebron/contracts": "file:vendor/nebron-contracts-2.1.0.tgz",
+    "@nebron/contracts": "file:vendor/nebron-contracts-2.2.0.tgz",
     "@nebron/permissions": "file:vendor/nebron-permissions-1.0.0.tgz",
     "dotenv": "^16.4.7",
     "fastify": "^5.12.8",
