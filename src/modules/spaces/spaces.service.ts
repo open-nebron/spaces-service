@@ -1420,6 +1420,36 @@ export class SpacesService {
       livekitUrl: string;
     };
   }
+
+  /**
+   * Returns aggregate space and membership counts for platform-wide admin analytics.
+   */
+  async getPlatformSpacesStats(since?: Date): Promise<{
+    spaces: number;
+    activeSpaces: number;
+    members: number;
+  }> {
+    const cutoff = since ?? new Date(Date.now() - 30 * 86_400_000);
+    const [spaces, members, activeByJoin, updatedSpaces] = await Promise.all([
+      getSpacesCollection(this.db).countDocuments({}),
+      getMembersCollection(this.db).countDocuments({}),
+      getMembersCollection(this.db).distinct('spaceId', { joinedAt: { $gte: cutoff } }),
+      getSpacesCollection(this.db)
+        .find({ updatedAt: { $gte: cutoff } }, { projection: { _id: 1 } })
+        .toArray(),
+    ]);
+
+    const activeIds = new Set<string>(activeByJoin.map(String));
+    for (const s of updatedSpaces) {
+      activeIds.add(s._id.toString());
+    }
+
+    return {
+      spaces,
+      activeSpaces: activeIds.size,
+      members,
+    };
+  }
 }
 
 export const defaultSpacesService = new SpacesService();

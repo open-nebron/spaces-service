@@ -365,4 +365,17 @@ export const spacesRoutes: FastifyPluginAsync<{ service?: SpacesService }> = asy
       });
     }
   );
+
+  // Internal aggregate platform stats (no PII)
+  app.get('/internal/analytics/spaces', { preHandler: [authenticateOrInternal] }, async (request, reply) => {
+    if (!(request as any).isInternalService) {
+      throw new ForbiddenError('Internal token required', 'forbidden');
+    }
+    const rawSince = (request.query as { since?: string })?.since;
+    const since = rawSince ? new Date(rawSince) : undefined;
+    const stats = await service.getPlatformSpacesStats(
+      since && !Number.isNaN(since.getTime()) ? since : undefined
+    );
+    return reply.status(200).send(stats);
+  });
 };

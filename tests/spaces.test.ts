@@ -1333,4 +1333,25 @@ describe('Spaces Service Integration Tests (V3-5)', () => {
     expect(patchRes.json().space.bannerKey).toBe('spaces/banners/eng.png');
     expect(patchRes.json().space.memberCount).toBe(1);
   });
+
+  it('31. GET /internal/analytics/spaces returns aggregate counts with valid internal token', async () => {
+    await createTestSpace('Stats Space');
+
+    const denied = await app.inject({
+      method: 'GET',
+      url: '/internal/analytics/spaces',
+      headers: { authorization: `Bearer ${tokenOwner}` },
+    });
+    expect(denied.statusCode).toBe(403);
+
+    const res = await app.inject({
+      method: 'GET',
+      url: '/internal/analytics/spaces',
+      headers: { 'x-internal-token': env.INTERNAL_TOKEN },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().spaces).toBeGreaterThanOrEqual(1);
+    expect(res.json().activeSpaces).toBeGreaterThanOrEqual(1);
+    expect(res.json().members).toBeGreaterThanOrEqual(1);
+  });
 });
