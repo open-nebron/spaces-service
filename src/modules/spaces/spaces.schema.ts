@@ -107,7 +107,30 @@ export const banUserSchema = z.object({
 
 export const membersQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(50),
-  before: z.string().datetime().optional(),
+  before: z.string().max(512).optional(),
+});
+
+export const muteBodySchema = z.object({
+  duration: z.enum(['hour', '8hours', 'week', 'forever']).nullable(),
+});
+
+export const updateNicknameSchema = z.object({
+  nickname: z
+    .union([
+      z
+        .string()
+        .transform(sanitizeText)
+        .refine((v) => v.length >= 1 && v.length <= 32, {
+          message: 'Nickname must be between 1 and 32 characters',
+        }),
+      z.null(),
+    ]),
+});
+
+export const resolveMentionsSchema = z.object({
+  body: z.string().max(10000),
+  channelId: z.string().regex(/^[0-9a-fA-F]{24}$/).optional(),
+  includeEveryone: z.boolean().optional().default(false),
 });
 
 const bigintStringSchema = z

@@ -14,12 +14,15 @@ import {
   editRoleSchema,
   editSpaceSchema,
   membersQuerySchema,
+  muteBodySchema,
+  resolveMentionsSchema,
   spaceCategoryParamSchema,
   spaceChannelParamSchema,
   spaceChannelUserParamSchema,
   spaceIdParamSchema,
   spaceRoleParamSchema,
   spaceUserParamSchema,
+  updateNicknameSchema,
 } from './spaces.schema.js';
 import { SpacesService, defaultSpacesService } from './spaces.service.js';
 
@@ -137,6 +140,30 @@ export const spacesRoutes: FastifyPluginAsync<{ service?: SpacesService }> = asy
     async (request, reply) => {
       const { id, userId } = spaceUserParamSchema.parse(request.params);
       await service.kickMember(id, request.user.userId, userId);
+      return reply.status(204).send();
+    }
+  );
+
+  // PATCH /spaces/:id/members/me — update own per-space nickname
+  app.patch<{ Params: { id: string } }>(
+    '/spaces/:id/members/me',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id } = spaceIdParamSchema.parse(request.params);
+      const body = updateNicknameSchema.parse(request.body ?? {});
+      await service.updateMyNickname(id, request.user.userId, body.nickname);
+      return reply.status(204).send();
+    }
+  );
+
+  // PATCH /spaces/:id/members/:userId/nickname — admin update member nickname (MANAGE_NICKNAMES)
+  app.patch<{ Params: { id: string; userId: string } }>(
+    '/spaces/:id/members/:userId/nickname',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id, userId } = spaceUserParamSchema.parse(request.params);
+      const body = updateNicknameSchema.parse(request.body ?? {});
+      await service.updateMemberNickname(id, request.user.userId, userId, body.nickname);
       return reply.status(204).send();
     }
   );
@@ -378,4 +405,78 @@ export const spacesRoutes: FastifyPluginAsync<{ service?: SpacesService }> = asy
     );
     return reply.status(200).send(stats);
   });
+
+  // Space & Channel Mutes
+  app.post<{ Params: { id: string } }>(
+    '/spaces/:id/mutes/space',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id } = spaceIdParamSchema.parse(request.params);
+      const body = muteBodySchema.parse(request.body ?? {});
+      await service.setSpaceMute(id, request.user.userId, body.duration);
+      return reply.status(204).send();
+    }
+  );
+
+  app.post<{ Params: { id: string; chId: string } }>(
+    '/spaces/:id/channels/:chId/mutes',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id, chId } = spaceChannelParamSchema.parse(request.params);
+      const body = muteBodySchema.parse(request.body ?? {});
+      await service.setChannelMute(id, chId, request.user.userId, body.duration);
+      return reply.status(204).send();
+    }
+  );
+
+  app.get<{ Params: { id: string } }>(
+    '/spaces/:id/mutes',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id } = spaceIdParamSchema.parse(request.params);
+      const res = await service.getMutes(id, request.user.userId);
+      return reply.status(200).send(res);
+    }
+  );
+
+  // Per-channel unread counts + mention flags for the authenticated user
+  app.get<{ Params: { id: string } }>(
+    '/spaces/:id/unread',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id } = spaceIdParamSchema.parse(request.params);
+      const unread = await service.getSpaceUnread(id, request.user.userId);
+      return reply.status(200).send(unread);
+    }
+  );
+
+  // Internal mute check for chat-service notification suppression
+  app.get<{ Params: { id: string; userId: string }; Querystring: { channelId?: string } }>(
+    '/internal/spaces/:id/mutes/:userId',
+    { preHandler: [authenticateOrInternal] },
+    async (request, reply) => {
+      if (!(request as any).isInternalService) {
+        throw new ForbiddenError('Internal token required', 'forbidden');
+      }
+      const { id, userId } = spaceUserParamSchema.parse(request.params);
+      const channelId = request.query?.channelId;
+      const status = await service.checkMuteStatus(id, userId, channelId);
+      return reply.status(200).send(status);
+    }
+  );
+
+  // Internal role & @everyone mention resolution for chat-service
+  app.post<{ Params: { id: string } }>(
+    '/internal/spaces/:id/resolve-mentions',
+    { preHandler: [authenticateOrInternal] },
+    async (request, reply) => {
+      if (!(request as any).isInternalService) {
+        throw new ForbiddenError('Internal token required', 'forbidden');
+      }
+      const { id } = spaceIdParamSchema.parse(request.params);
+      const body = resolveMentionsSchema.parse(request.body ?? {});
+      const res = await service.resolveMentions(id, body);
+      return reply.status(200).send(res);
+    }
+  );
 };

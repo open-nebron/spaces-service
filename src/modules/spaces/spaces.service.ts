@@ -1,11 +1,13 @@
 import crypto from 'node:crypto';
 import { ObjectId, type Db } from 'mongodb';
+import type { Redis } from 'ioredis';
 import {
   DEFAULT_EVERYONE_PERMISSIONS,
   PermissionBits,
   canConnectVoice,
   canCreateInvites,
   canManageChannels,
+  canManageNicknames,
   canManageRoles,
   canManageSpace,
   canView,
@@ -23,6 +25,7 @@ import {
   getInvitesCollection,
   getMembersCollection,
   getRolesCollection,
+  getSpaceMutesCollection,
   getSpacesCollection,
   type BanDocument,
   type CategoryDocument,
@@ -32,7 +35,9 @@ import {
   type MemberDocument,
   type RoleDocument,
   type SpaceDocument,
+  type SpaceMuteDocument,
 } from '../../db/mongo.js';
+import { getRedisClient } from '../../db/redis.js';
 import { env } from '../../config/env.js';
 import {
   BadRequestError,
@@ -93,6 +98,13 @@ export interface RoleResponse {
   createdAt: string;
 }
 
+export interface MemberRoleSummary {
+  id: string;
+  name: string;
+  color: string | null;
+  position: number;
+}
+
 export interface MemberResponse {
   userId: string;
   spaceId: string;
@@ -102,6 +114,26 @@ export interface MemberResponse {
   timeoutUntil: string | null;
   isOwner: boolean;
 }
+
+export interface EnrichedMemberResponse {
+  userId: string;
+  spaceId: string;
+  username: string | null;
+  name: string | null;
+  avatarUrl: string | null;
+  verified: boolean;
+  isPrivate: boolean;
+  nickname: string | null;
+  roles: MemberRoleSummary[];
+  roleIds: string[];
+  topRole: MemberRoleSummary | null;
+  online: boolean;
+  joinedAt: string;
+  timeoutUntil: string | null;
+  isOwner: boolean;
+}
+
+export type MuteDuration = 'hour' | '8hours' | 'week' | 'forever' | null;
 
 export interface InviteResponse {
   code: string;
@@ -117,7 +149,9 @@ export interface InviteResponse {
 export interface SpacesServiceConfig {
   chatUrl?: string;
   voiceUrl?: string;
+  coreUrl?: string;
   internalToken?: string;
+  redis?: Redis;
 }
 
 export class SpacesService {
@@ -125,7 +159,9 @@ export class SpacesService {
   private publisher: SpacesEventPublisher;
   private chatUrl: string;
   private voiceUrl: string;
+  private coreUrl: string;
   private internalToken: string;
+  private customRedis?: Redis;
 
   constructor(
     customDb?: Db,
@@ -136,7 +172,18 @@ export class SpacesService {
     this.publisher = publisher ?? defaultSpacesEventPublisher;
     this.chatUrl = (config?.chatUrl ?? env.CHAT_URL).replace(/\/$/, '');
     this.voiceUrl = (config?.voiceUrl ?? env.VOICE_URL).replace(/\/$/, '');
+    this.coreUrl = (config?.coreUrl ?? env.CORE_URL).replace(/\/$/, '');
     this.internalToken = config?.internalToken ?? env.INTERNAL_TOKEN;
+    this.customRedis = config?.redis;
+  }
+
+  private getOptionalRedis(): Redis | null {
+    if (this.customRedis) return this.customRedis;
+    try {
+      return getRedisClient();
+    } catch {
+      return null;
+    }
   }
 
   private get db(): Db {
@@ -163,6 +210,173 @@ export class SpacesService {
   }
   private invitesCol() {
     return getInvitesCollection(this.db);
+  }
+  private mutesCol() {
+    return getSpaceMutesCollection(this.db);
+  }
+
+  private async fetchUserSummaries(
+    userIds: string[]
+  ): Promise<
+    Map<
+      string,
+      {
+        username: string | null;
+        name: string | null;
+        avatarUrl: string | null;
+        verified: boolean;
+        isPrivate: boolean;
+        online: boolean;
+      }
+    >
+  > {
+    const unique = Array.from(new Set(userIds.filter(Boolean)));
+    const result = new Map<
+      string,
+      {
+        username: string | null;
+        name: string | null;
+        avatarUrl: string | null;
+        verified: boolean;
+        isPrivate: boolean;
+        online: boolean;
+      }
+    >();
+    if (unique.length === 0) return result;
+
+    const redis = this.getOptionalRedis();
+    const onlineMap = new Map<string, boolean>();
+    if (redis) {
+      try {
+        const pipe = redis.pipeline();
+        for (const uid of unique) {
+          pipe.hget(`presence:${uid}`, 'sockets');
+        }
+        const res = await pipe.exec();
+        unique.forEach((uid, i) => {
+          const val = res?.[i]?.[1];
+          onlineMap.set(uid, Number(val) > 0);
+        });
+      } catch {
+        // Ignore Redis presence failures
+      }
+    }
+
+    await Promise.all(
+      unique.map(async (uid) => {
+        const cacheKey = `space:user_summary:${uid}`;
+        let cachedProf: {
+          username: string | null;
+          name: string | null;
+          avatarUrl: string | null;
+          verified: boolean;
+          isPrivate: boolean;
+          showOnlineStatus?: string;
+          online?: boolean;
+        } | null = null;
+
+        if (redis) {
+          try {
+            const raw = await redis.get(cacheKey);
+            if (raw) {
+              cachedProf = JSON.parse(raw);
+            }
+          } catch {
+            // Ignore cache read error
+          }
+        }
+
+        if (!cachedProf) {
+          try {
+            const res = await fetch(`${this.coreUrl}/users/${encodeURIComponent(uid)}`, {
+              method: 'GET',
+              headers: {
+                'x-internal-token': this.internalToken,
+                'Content-Type': 'application/json',
+              },
+              signal: AbortSignal.timeout(700),
+            });
+            if (res.ok) {
+              const p = (await res.json()) as any;
+              cachedProf = {
+                username: p.username ?? null,
+                name: p.name ?? null,
+                avatarUrl: p.avatarUrl ?? null,
+                verified: Boolean(p.verified),
+                isPrivate: Boolean(p.isPrivate),
+                showOnlineStatus: p.privacy?.showOnlineStatus ?? 'everyone',
+                online: Boolean(p.online),
+              };
+              if (redis) {
+                try {
+                  await redis.set(cacheKey, JSON.stringify(cachedProf), 'EX', 60);
+                } catch {
+                  // Ignore cache write error
+                }
+              }
+            }
+          } catch {
+            // Core-backend unavailable (e.g. unit tests) -> graceful fallback
+          }
+        }
+
+        const allowOnline = cachedProf?.showOnlineStatus !== 'nobody';
+        const isOnline = allowOnline && Boolean(onlineMap.get(uid) ?? cachedProf?.online);
+        result.set(uid, {
+          username: cachedProf?.username ?? null,
+          name: cachedProf?.name ?? null,
+          avatarUrl: cachedProf?.avatarUrl ?? null,
+          verified: Boolean(cachedProf?.verified),
+          isPrivate: Boolean(cachedProf?.isPrivate),
+          online: isOnline,
+        });
+      })
+    );
+
+    return result;
+  }
+
+  private async resolveDisplayName(spaceId: string, userId: string): Promise<string> {
+    const member = await this.membersCol().findOne({ spaceId, userId });
+    if (member?.nickname) return member.nickname;
+    const summaries = await this.fetchUserSummaries([userId]);
+    const prof = summaries.get(userId);
+    return prof?.name || prof?.username || userId.slice(0, 8);
+  }
+
+  private async emitSystemMessage(
+    spaceId: string,
+    systemType: string,
+    data: Record<string, unknown>,
+    preferredConversationId?: string | null
+  ): Promise<void> {
+    try {
+      let convId = preferredConversationId ?? null;
+      if (!convId) {
+        const textChannels = await this.channelsCol()
+          .find({ spaceId, kind: 'text', conversationId: { $ne: null } })
+          .sort({ position: 1 })
+          .toArray();
+        const general = textChannels.find((c) => c.name.toLowerCase() === 'general') ?? textChannels[0];
+        convId = general?.conversationId ?? null;
+      }
+      if (!convId) return;
+
+      await fetch(
+        `${this.chatUrl}/internal/channels/${encodeURIComponent(convId)}/system-message`,
+        {
+          method: 'POST',
+          headers: {
+            'x-internal-token': this.internalToken,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ systemType, data }),
+          signal: AbortSignal.timeout(1500),
+        }
+      );
+    } catch {
+      // Non-blocking best-effort system message
+    }
   }
 
   private parseObjectId(id: string, entity: string): ObjectId {
@@ -770,6 +984,12 @@ export class SpacesService {
 
     await this.publisher.publishMemberAdded(invite.spaceId, userId, invite.createdBy);
 
+    const joinName = await this.resolveDisplayName(invite.spaceId, userId);
+    await this.emitSystemMessage(invite.spaceId, 'member_joined', {
+      userId,
+      name: joinName,
+    });
+
     return {
       space: this.formatSpace(updatedSpace ?? space),
       alreadyMember: false,
@@ -816,6 +1036,22 @@ export class SpacesService {
     );
 
     await this.publisher.publishMemberRemoved(spaceId, targetUserId, actorId);
+
+    const targetName = targetMember.nickname || (await this.resolveDisplayName(spaceId, targetUserId));
+    if (isSelfLeave) {
+      await this.emitSystemMessage(spaceId, 'member_left', {
+        userId: targetUserId,
+        name: targetName,
+      });
+    } else {
+      const adminName = await this.resolveDisplayName(spaceId, actorId);
+      await this.emitSystemMessage(spaceId, 'member_kicked', {
+        userId: targetUserId,
+        name: targetName,
+        adminId: actorId,
+        adminName,
+      });
+    }
   }
 
   async banMember(
@@ -905,32 +1141,130 @@ export class SpacesService {
     actorId: string,
     limit: number = 50,
     before?: string
-  ): Promise<{ members: MemberResponse[]; nextCursor: string | null }> {
+  ): Promise<{
+    data: EnrichedMemberResponse[];
+    members: EnrichedMemberResponse[];
+    hasMore: boolean;
+    nextCursor: string | null;
+  }> {
     const resolved = await this.resolveEffectivePermissions(spaceId, actorId);
     if (!resolved.isMember) {
       throw new ForbiddenError('You are not a member of this space', 'not_a_member');
     }
 
-    const query: Record<string, any> = { spaceId };
+    const allDocs = await this.membersCol().find({ spaceId }).toArray();
+    const roleMap = new Map(
+      resolved.roles
+        .filter((r) => !r.isDefault)
+        .map((r) => [
+          r._id.toString(),
+          {
+            id: r._id.toString(),
+            name: r.name,
+            color: r.color ?? null,
+            position: r.position,
+          } satisfies MemberRoleSummary,
+        ])
+    );
+
+    const withSortKey = allDocs.map((m) => {
+      const roleIds = m.roles ?? [];
+      const memberRoles = roleIds
+        .map((rid) => roleMap.get(rid))
+        .filter((r): r is MemberRoleSummary => Boolean(r))
+        .sort((a, b) => b.position - a.position);
+      const topRole = memberRoles[0] ?? null;
+      const isOwner = m.userId === resolved.space.ownerId;
+      const hoistRank = isOwner ? Number.MAX_SAFE_INTEGER : topRole ? topRole.position : 0;
+      const joinedMs = (m.joinedAt instanceof Date ? m.joinedAt : new Date(m.joinedAt)).getTime();
+      return { doc: m, memberRoles, roleIds, topRole, isOwner, hoistRank, joinedMs };
+    });
+
+    // Role hoisting: highest role position DESC, then joinedAt DESC, then userId ASC
+    withSortKey.sort((a, b) => {
+      if (b.hoistRank !== a.hoistRank) return b.hoistRank - a.hoistRank;
+      if (b.joinedMs !== a.joinedMs) return b.joinedMs - a.joinedMs;
+      return a.doc.userId.localeCompare(b.doc.userId);
+    });
+
+    let afterCursor = withSortKey;
     if (before) {
-      query.joinedAt = { $lt: new Date(before) };
+      let decoded: { p?: number; j?: number; u?: string } | null = null;
+      try {
+        decoded = JSON.parse(Buffer.from(before, 'base64url').toString('utf8'));
+      } catch {
+        decoded = null;
+      }
+
+      if (decoded && typeof decoded.p === 'number' && typeof decoded.j === 'number' && typeof decoded.u === 'string') {
+        const idx = withSortKey.findIndex(
+          (item) =>
+            item.doc.userId === decoded!.u &&
+            item.hoistRank === decoded!.p &&
+            item.joinedMs === decoded!.j
+        );
+        if (idx >= 0) {
+          afterCursor = withSortKey.slice(idx + 1);
+        } else {
+          afterCursor = withSortKey.filter(
+            (item) =>
+              item.hoistRank < decoded!.p! ||
+              (item.hoistRank === decoded!.p! &&
+                (item.joinedMs < decoded!.j! ||
+                  (item.joinedMs === decoded!.j! && item.doc.userId > decoded!.u!)))
+          );
+        }
+      } else {
+        const dt = new Date(before);
+        if (!Number.isNaN(dt.getTime())) {
+          afterCursor = withSortKey.filter((item) => item.joinedMs < dt.getTime());
+        }
+      }
     }
 
-    const docs = await this.membersCol()
-      .find(query)
-      .sort({ joinedAt: -1 })
-      .limit(limit + 1)
-      .toArray();
-
-    const hasMore = docs.length > limit;
-    const pageDocs = hasMore ? docs.slice(0, limit) : docs;
+    const hasMore = afterCursor.length > limit;
+    const pageItems = hasMore ? afterCursor.slice(0, limit) : afterCursor;
+    const last = pageItems[pageItems.length - 1];
     const nextCursor =
-      hasMore && pageDocs[pageDocs.length - 1]
-        ? new Date(pageDocs[pageDocs.length - 1].joinedAt).toISOString()
+      hasMore && last
+        ? Buffer.from(
+            JSON.stringify({ p: last.hoistRank, j: last.joinedMs, u: last.doc.userId }),
+            'utf8'
+          ).toString('base64url')
         : null;
 
+    const summaries = await this.fetchUserSummaries(pageItems.map((p) => p.doc.userId));
+    const enriched: EnrichedMemberResponse[] = pageItems.map((item) => {
+      const prof = summaries.get(item.doc.userId);
+      const joinedAtIso = new Date(item.joinedMs).toISOString();
+      return {
+        userId: item.doc.userId,
+        spaceId: item.doc.spaceId,
+        username: prof?.username ?? null,
+        name: prof?.name ?? null,
+        avatarUrl: prof?.avatarUrl ?? null,
+        verified: Boolean(prof?.verified),
+        isPrivate: Boolean(prof?.isPrivate),
+        nickname: item.doc.nickname ?? null,
+        roles: item.memberRoles,
+        roleIds: item.roleIds,
+        topRole: item.topRole,
+        online: Boolean(prof?.online),
+        joinedAt: joinedAtIso,
+        timeoutUntil: item.doc.timeoutUntil
+          ? (item.doc.timeoutUntil instanceof Date
+              ? item.doc.timeoutUntil
+              : new Date(item.doc.timeoutUntil)
+            ).toISOString()
+          : null,
+        isOwner: item.isOwner,
+      };
+    });
+
     return {
-      members: pageDocs.map((m) => this.formatMember(m, resolved.space.ownerId)),
+      data: enriched,
+      members: enriched,
+      hasMore,
       nextCursor,
     };
   }
@@ -1141,6 +1475,23 @@ export class SpacesService {
     }
 
     await this.publisher.publishMemberRolesChanged(spaceId, targetUserId, actorId);
+
+    const prevSet = new Set(targetMember.roles ?? []);
+    const newlyAddedRoleId = uniqueRoleIds.find((rid) => !prevSet.has(rid));
+    if (newlyAddedRoleId) {
+      const addedRole = roleMap.get(newlyAddedRoleId);
+      if (addedRole) {
+        const targetName =
+          updated.nickname || (await this.resolveDisplayName(spaceId, targetUserId));
+        await this.emitSystemMessage(spaceId, 'role_changed', {
+          userId: targetUserId,
+          name: targetName,
+          roleId: addedRole._id.toString(),
+          roleName: addedRole.name,
+        });
+      }
+    }
+
     return this.formatMember(updated, resolved.space.ownerId);
   }
 
@@ -1215,6 +1566,16 @@ export class SpacesService {
 
     await this.channelsCol().insertOne(doc as any);
     await this.publisher.publishChannelCreated(spaceId, channelId, input.kind, input.name);
+
+    const adminName = await this.resolveDisplayName(spaceId, actorId);
+    await this.emitSystemMessage(spaceId, 'channel_created', {
+      channelId,
+      name: input.name,
+      kind: input.kind,
+      adminId: actorId,
+      adminName,
+    });
+
     return this.formatChannel(doc);
   }
 
@@ -1449,6 +1810,394 @@ export class SpacesService {
       activeSpaces: activeIds.size,
       members,
     };
+  }
+
+  private computeMuteUntil(duration: MuteDuration): Date | null {
+    if (!duration || duration === 'forever') return null;
+    const now = Date.now();
+    switch (duration) {
+      case 'hour':
+        return new Date(now + 3600_000);
+      case '8hours':
+        return new Date(now + 8 * 3600_000);
+      case 'week':
+        return new Date(now + 7 * 86_400_000);
+      default:
+        return null;
+    }
+  }
+
+  private async invalidateMuteCache(userId: string, spaceId: string, channelId?: string): Promise<void> {
+    const redis = this.getOptionalRedis();
+    if (!redis) return;
+    try {
+      if (channelId) {
+        await redis.del(`space:mute:check:${userId}:${spaceId}:${channelId}`);
+      } else if (typeof (redis as any).scan === 'function') {
+        let cursor = '0';
+        do {
+          const [nextCursor, keys] = (await (redis as any).scan(
+            cursor,
+            'MATCH',
+            `space:mute:check:${userId}:${spaceId}:*`,
+            'COUNT',
+            100
+          )) as [string, string[]];
+          cursor = nextCursor;
+          if (keys.length > 0) await redis.del(...keys);
+        } while (cursor !== '0');
+      }
+    } catch {
+      // Non-blocking cache invalidation
+    }
+  }
+
+  async setSpaceMute(spaceId: string, userId: string, duration: MuteDuration): Promise<void> {
+    const resolved = await this.resolveEffectivePermissions(spaceId, userId);
+    if (!resolved.isMember) {
+      throw new ForbiddenError('You are not a member of this space', 'not_a_member');
+    }
+
+    if (duration === null) {
+      await this.mutesCol().deleteOne({ userId, targetType: 'space', targetId: spaceId });
+    } else {
+      const mutedUntil = this.computeMuteUntil(duration);
+      await this.mutesCol().updateOne(
+        { userId, targetType: 'space', targetId: spaceId },
+        {
+          $set: {
+            userId,
+            targetType: 'space',
+            targetId: spaceId,
+            mutedUntil,
+            createdAt: new Date(),
+          },
+        },
+        { upsert: true }
+      );
+    }
+
+    await this.invalidateMuteCache(userId, spaceId);
+  }
+
+  async setChannelMute(
+    spaceId: string,
+    channelId: string,
+    userId: string,
+    duration: MuteDuration
+  ): Promise<void> {
+    const resolved = await this.resolveEffectivePermissions(spaceId, userId, channelId);
+    if (!resolved.isMember) {
+      throw new ForbiddenError('You are not a member of this space', 'not_a_member');
+    }
+
+    if (duration === null) {
+      await this.mutesCol().deleteOne({ userId, targetType: 'channel', targetId: channelId });
+    } else {
+      const mutedUntil = this.computeMuteUntil(duration);
+      await this.mutesCol().updateOne(
+        { userId, targetType: 'channel', targetId: channelId },
+        {
+          $set: {
+            userId,
+            targetType: 'channel',
+            targetId: channelId,
+            mutedUntil,
+            createdAt: new Date(),
+          },
+        },
+        { upsert: true }
+      );
+    }
+
+    await this.invalidateMuteCache(userId, spaceId, channelId);
+  }
+
+  async getMutes(
+    spaceId: string,
+    userId: string
+  ): Promise<{
+    spaceMutedUntil: string | null;
+    spaceMuted: boolean;
+    channelMutes: Array<{ channelId: string; mutedUntil: string | null }>;
+  }> {
+    const resolved = await this.resolveEffectivePermissions(spaceId, userId);
+    if (!resolved.isMember) {
+      throw new ForbiddenError('You are not a member of this space', 'not_a_member');
+    }
+
+    const channels = await this.channelsCol()
+      .find({ spaceId }, { projection: { _id: 1 } })
+      .toArray();
+    const channelIds = channels.map((c) => c._id.toString());
+
+    const docs = await this.mutesCol()
+      .find({
+        userId,
+        $or: [
+          { targetType: 'space', targetId: spaceId },
+          ...(channelIds.length > 0 ? [{ targetType: 'channel' as const, targetId: { $in: channelIds } }] : []),
+        ],
+      })
+      .toArray();
+
+    const now = Date.now();
+    let spaceMuteDoc: SpaceMuteDocument | null = null;
+    const activeChannelMutes: Array<{ channelId: string; mutedUntil: string | null }> = [];
+    const expiredIds: any[] = [];
+
+    for (const d of docs) {
+      if (d.mutedUntil && new Date(d.mutedUntil).getTime() <= now) {
+        if (d._id) expiredIds.push(d._id);
+        continue;
+      }
+      if (d.targetType === 'space') {
+        spaceMuteDoc = d;
+      } else {
+        activeChannelMutes.push({
+          channelId: d.targetId,
+          mutedUntil: d.mutedUntil ? new Date(d.mutedUntil).toISOString() : null,
+        });
+      }
+    }
+
+    if (expiredIds.length > 0) {
+      await this.mutesCol().deleteMany({ _id: { $in: expiredIds } });
+    }
+
+    return {
+      spaceMutedUntil: spaceMuteDoc?.mutedUntil
+        ? new Date(spaceMuteDoc.mutedUntil).toISOString()
+        : null,
+      spaceMuted: Boolean(spaceMuteDoc),
+      channelMutes: activeChannelMutes,
+    };
+  }
+
+  async checkMuteStatus(
+    spaceId: string,
+    userId: string,
+    channelId?: string
+  ): Promise<{ muted: boolean; spaceMuted: boolean; channelMuted: boolean }> {
+    const now = Date.now();
+    const targets: Array<{ targetType: 'space' | 'channel'; targetId: string }> = [
+      { targetType: 'space', targetId: spaceId },
+    ];
+    if (channelId) {
+      targets.push({ targetType: 'channel', targetId: channelId });
+    }
+
+    const docs = await this.mutesCol().find({ userId, $or: targets }).toArray();
+    let spaceMuted = false;
+    let channelMuted = false;
+    for (const d of docs) {
+      if (d.mutedUntil && new Date(d.mutedUntil).getTime() <= now) continue;
+      if (d.targetType === 'space') spaceMuted = true;
+      if (d.targetType === 'channel') channelMuted = true;
+    }
+    return {
+      muted: spaceMuted || channelMuted,
+      spaceMuted,
+      channelMuted,
+    };
+  }
+
+  async updateMyNickname(
+    spaceId: string,
+    userId: string,
+    nickname: string | null
+  ): Promise<void> {
+    const resolved = await this.resolveEffectivePermissions(spaceId, userId);
+    if (!resolved.isMember) {
+      throw new ForbiddenError('You are not a member of this space', 'not_a_member');
+    }
+
+    const res = await this.membersCol().updateOne(
+      { spaceId, userId },
+      { $set: { nickname: nickname ?? null } }
+    );
+    if (res.matchedCount === 0) {
+      throw new NotFoundError('Member not found', 'member_not_found');
+    }
+  }
+
+  async updateMemberNickname(
+    spaceId: string,
+    actorId: string,
+    targetUserId: string,
+    nickname: string | null
+  ): Promise<void> {
+    const resolved = await this.requireSpacePermission(
+      spaceId,
+      actorId,
+      canManageNicknames,
+      'missing_permission',
+      'Missing MANAGE_NICKNAMES permission'
+    );
+
+    if (targetUserId === resolved.space.ownerId && actorId !== resolved.space.ownerId) {
+      throw new ForbiddenError('Cannot change the space owner nickname', 'cannot_modify_owner');
+    }
+
+    const targetMember = await this.membersCol().findOne({ spaceId, userId: targetUserId });
+    if (!targetMember) {
+      throw new NotFoundError('Member not found', 'member_not_found');
+    }
+
+    if (!resolved.isOwner && !isAdministrator(resolved.permissions) && targetUserId !== actorId) {
+      const actorPos = await this.getHighestRolePosition(resolved.space, resolved.member!, resolved.roles);
+      const targetPos = await this.getHighestRolePosition(resolved.space, targetMember, resolved.roles);
+      if (targetPos >= actorPos) {
+        throw new ForbiddenError(
+          'Cannot change nickname of member with equal or higher role',
+          'insufficient_role_hierarchy'
+        );
+      }
+    }
+
+    await this.membersCol().updateOne(
+      { spaceId, userId: targetUserId },
+      { $set: { nickname: nickname ?? null } }
+    );
+  }
+
+  async resolveMentions(
+    spaceId: string,
+    input: { body: string; channelId?: string; includeEveryone?: boolean }
+  ): Promise<{
+    matchedRoles: Array<{ id: string; name: string; userIds: string[] }>;
+    allMemberIds: string[];
+  }> {
+    const space = await this.requireSpace(spaceId);
+    const [roles, members] = await Promise.all([
+      this.rolesCol().find({ spaceId }).sort({ position: -1 }).toArray(),
+      this.membersCol().find({ spaceId }).toArray(),
+    ]);
+
+    let channel: ChannelDocument | null = null;
+    if (input.channelId) {
+      const chOid = this.parseObjectId(input.channelId, 'Channel');
+      channel = await this.channelsCol().findOne({ _id: chOid, spaceId });
+    }
+
+    const canMemberViewChannel = (m: MemberDocument): boolean => {
+      if (!channel) return true;
+      const isOwner = m.userId === space.ownerId;
+      const assignedSet = new Set(m.roles ?? []);
+      const mRoles = roles.filter((r) => r.isDefault || assignedSet.has(r._id.toString()));
+      const mRoleIds = new Set(mRoles.map((r) => r._id.toString()));
+      const channelOverridesByRole = (channel.permissionOverrides || [])
+        .filter((o) => o.targetType === 'role' && mRoleIds.has(o.targetId))
+        .map((o) => ({
+          targetType: 'role' as const,
+          targetId: o.targetId,
+          isDefault: o.targetId === space.defaultRoleId,
+          allow: o.allow,
+          deny: o.deny,
+        }));
+      const memberOw = (channel.permissionOverrides || []).find(
+        (o) => o.targetType === 'member' && o.targetId === m.userId
+      );
+      const perms = resolvePermissions({
+        isOwner,
+        roles: mRoles.map((r) => ({ id: r._id.toString(), permissions: r.permissions, isDefault: r.isDefault })),
+        channelOverridesByRole,
+        memberOverride: memberOw ?? null,
+      });
+      return canView(perms);
+    };
+
+    const visibleMembers = members.filter(canMemberViewChannel);
+    const matchedRoles: Array<{ id: string; name: string; userIds: string[] }> = [];
+
+    for (const role of roles) {
+      if (role.isDefault) continue;
+      const escaped = role.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const regex = new RegExp(`(?<![a-z0-9_])@${escaped}(?![a-z0-9_-])`, 'i');
+      if (regex.test(input.body)) {
+        const rid = role._id.toString();
+        const userIds = visibleMembers
+          .filter((m) => (m.roles ?? []).includes(rid))
+          .map((m) => m.userId);
+        matchedRoles.push({ id: rid, name: role.name, userIds });
+      }
+    }
+
+    const allMemberIds = input.includeEveryone ? visibleMembers.map((m) => m.userId) : [];
+    return { matchedRoles, allMemberIds };
+  }
+
+  async getSpaceUnread(
+    spaceId: string,
+    userId: string
+  ): Promise<{
+    channels: Array<{
+      channelId: string;
+      conversationId: string;
+      unreadCount: number;
+      hasMention: boolean;
+      lastMessageAt: string | null;
+    }>;
+    spaceUnreadCount: number;
+    spaceHasMention: boolean;
+  }> {
+    const resolved = await this.resolveEffectivePermissions(spaceId, userId);
+    if (!resolved.isMember) {
+      throw new ForbiddenError('You are not a member of this space', 'not_a_member');
+    }
+
+    const channels = await this.channelsCol().find({ spaceId, kind: 'text' }).toArray();
+    const visibleByConvId = new Map<string, string>();
+    for (const ch of channels) {
+      if (!ch.conversationId) continue;
+      const chRes = await this.resolveEffectivePermissions(spaceId, userId, ch._id.toString());
+      if (canView(chRes.permissions)) {
+        visibleByConvId.set(ch.conversationId, ch._id.toString());
+      }
+    }
+
+    try {
+      const res = await fetch(
+        `${this.chatUrl}/internal/spaces/unread?userId=${encodeURIComponent(userId)}&spaceId=${encodeURIComponent(
+          spaceId
+        )}`,
+        {
+          method: 'GET',
+          headers: { 'x-internal-token': this.internalToken },
+          signal: AbortSignal.timeout(3000),
+        }
+      );
+      if (!res.ok) {
+        return { channels: [], spaceUnreadCount: 0, spaceHasMention: false };
+      }
+      const json = (await res.json()) as {
+        channels?: Array<{
+          channelId: string;
+          spaceChannelId?: string | null;
+          unreadCount: number;
+          hasMention: boolean;
+          lastMessageAt: string | null;
+        }>;
+      };
+
+      const filtered = (json.channels || [])
+        .filter((c) => visibleByConvId.has(c.channelId))
+        .map((c) => ({
+          channelId: visibleByConvId.get(c.channelId)!,
+          conversationId: c.channelId,
+          unreadCount: c.unreadCount,
+          hasMention: c.hasMention,
+          lastMessageAt: c.lastMessageAt,
+        }));
+
+      return {
+        channels: filtered,
+        spaceUnreadCount: filtered.reduce((acc, c) => acc + c.unreadCount, 0),
+        spaceHasMention: filtered.some((c) => c.hasMention),
+      };
+    } catch {
+      return { channels: [], spaceUnreadCount: 0, spaceHasMention: false };
+    }
   }
 }
 

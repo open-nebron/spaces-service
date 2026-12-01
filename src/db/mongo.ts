@@ -87,6 +87,15 @@ export interface InviteDocument {
   createdAt: Date;
 }
 
+export interface SpaceMuteDocument {
+  _id?: any;
+  userId: string;
+  targetType: 'space' | 'channel';
+  targetId: string;
+  mutedUntil: Date | null;
+  createdAt: Date;
+}
+
 let client: MongoClient | null = null;
 let db: Db | null = null;
 
@@ -138,6 +147,13 @@ export async function initMongoIndexes(database: Db): Promise<void> {
   const invites = database.collection<InviteDocument>('invites');
   await invites.createIndex({ code: 1 }, { unique: true, name: 'idx_invites_code_unique' });
   await invites.createIndex({ spaceId: 1, createdAt: -1 }, { name: 'idx_invites_spaceId' });
+
+  const spaceMutes = database.collection<SpaceMuteDocument>('space_mutes');
+  await spaceMutes.createIndex(
+    { userId: 1, targetType: 1, targetId: 1 },
+    { unique: true, name: 'idx_space_mutes_user_target_unique' }
+  );
+  await spaceMutes.createIndex({ userId: 1 }, { name: 'idx_space_mutes_userId' });
 }
 
 export function getDb(): Db {
@@ -199,4 +215,8 @@ export function getBansCollection(dbInstance?: Db): Collection<BanDocument> {
 
 export function getInvitesCollection(dbInstance?: Db): Collection<InviteDocument> {
   return (dbInstance ?? getDb()).collection<InviteDocument>('invites');
+}
+
+export function getSpaceMutesCollection(dbInstance?: Db): Collection<SpaceMuteDocument> {
+  return (dbInstance ?? getDb()).collection<SpaceMuteDocument>('space_mutes');
 }
