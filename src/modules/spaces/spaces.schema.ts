@@ -41,7 +41,10 @@ export const spaceChannelUserParamSchema = z.object({
 
 export const spaceCategoryParamSchema = z.object({
   id: z.string().regex(/^[0-9a-fA-F]{24}$/, 'Invalid space ID format'),
-  catId: z.string().regex(/^[0-9a-fA-F]{24}$/, 'Invalid category ID format'),
+  catId: z.string().refine(
+    (v) => v === 'uncategorized' || /^[0-9a-fA-F]{24}$/.test(v),
+    'Invalid category ID format'
+  ),
 });
 
 export const createSpaceSchema = z.object({
@@ -194,7 +197,7 @@ export const createChannelSchema = z.object({
     .refine((v) => v.length >= 1 && v.length <= 100, {
       message: 'Channel name must be 1-100 characters',
     }),
-  kind: z.enum(['text', 'voice']),
+  kind: z.enum(['text', 'voice', 'announcement', 'forum']),
   categoryId: z.string().regex(/^[0-9a-fA-F]{24}$/).nullable().optional(),
   topic: z
     .string()
@@ -203,6 +206,7 @@ export const createChannelSchema = z.object({
     .nullable()
     .optional(),
   position: z.number().int().min(0).max(1000).optional(),
+  slowModeSeconds: z.number().int().min(0).max(21600).optional(),
   permissionOverrides: z.array(channelOverrideSchema).max(100).optional(),
 });
 
@@ -222,7 +226,39 @@ export const editChannelSchema = z.object({
     .optional(),
   categoryId: z.string().regex(/^[0-9a-fA-F]{24}$/).nullable().optional(),
   position: z.number().int().min(0).max(1000).optional(),
+  slowModeSeconds: z.number().int().min(0).max(21600).optional(),
   permissionOverrides: z.array(channelOverrideSchema).max(100).optional(),
+});
+
+export const welcomeScreenSchema = z.object({
+  enabled: z.boolean(),
+  title: z
+    .string()
+    .transform(sanitizeText)
+    .refine((v) => v.length <= 120, 'Welcome title max 120 characters')
+    .optional()
+    .default(''),
+  description: z
+    .string()
+    .transform(sanitizeText)
+    .refine((v) => v.length <= 1000, 'Welcome description max 1000 characters')
+    .optional()
+    .default(''),
+  channels: z.array(z.string().regex(/^[0-9a-fA-F]{24}$/)).max(20).optional().default([]),
+  questions: z
+    .array(
+      z
+        .string()
+        .transform(sanitizeText)
+        .refine((v) => v.length >= 1 && v.length <= 200, 'Question must be 1-200 characters')
+    )
+    .max(10)
+    .optional()
+    .default([]),
+});
+
+export const reorderSchema = z.object({
+  order: z.array(z.string().regex(/^[0-9a-fA-F]{24}$/)).min(1).max(200),
 });
 
 export const createCategorySchema = z.object({

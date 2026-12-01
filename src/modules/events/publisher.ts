@@ -132,7 +132,7 @@ export class SpacesEventPublisher {
   async publishChannelCreated(
     spaceId: string,
     channelId: string,
-    kind: 'text' | 'voice',
+    kind: 'text' | 'voice' | 'announcement' | 'forum',
     name: string
   ): Promise<void> {
     await this.publish('spaces.channel.created', {

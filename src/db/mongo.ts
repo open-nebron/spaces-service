@@ -1,6 +1,14 @@
 import { MongoClient, type Collection, type Db } from 'mongodb';
 import { env } from '../config/env.js';
 
+export interface WelcomeScreenConfig {
+  enabled: boolean;
+  title: string;
+  description: string;
+  channels: string[];
+  questions: string[];
+}
+
 export interface SpaceDocument {
   _id?: any;
   name: string;
@@ -10,6 +18,7 @@ export interface SpaceDocument {
   ownerId: string;
   memberCount: number;
   defaultRoleId: string;
+  welcomeScreen?: WelcomeScreenConfig | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -33,11 +42,12 @@ export interface ChannelDocument {
   _id?: any;
   spaceId: string;
   categoryId: string | null;
-  kind: 'text' | 'voice';
+  kind: 'text' | 'voice' | 'announcement' | 'forum';
   name: string;
   topic: string | null;
   position: number;
   conversationId: string | null;
+  slowModeSeconds?: number;
   permissionOverrides: ChannelPermissionOverride[];
   createdAt: Date;
   updatedAt: Date;

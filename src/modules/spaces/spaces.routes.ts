@@ -15,6 +15,7 @@ import {
   editSpaceSchema,
   membersQuerySchema,
   muteBodySchema,
+  reorderSchema,
   resolveMentionsSchema,
   spaceCategoryParamSchema,
   spaceChannelParamSchema,
@@ -23,6 +24,7 @@ import {
   spaceRoleParamSchema,
   spaceUserParamSchema,
   updateNicknameSchema,
+  welcomeScreenSchema,
 } from './spaces.schema.js';
 import { SpacesService, defaultSpacesService } from './spaces.service.js';
 
@@ -254,7 +256,18 @@ export const spacesRoutes: FastifyPluginAsync<{ service?: SpacesService }> = asy
     }
   );
 
-  // Categories
+  // Categories (register reorder BEFORE :catId param routes)
+  app.post<{ Params: { id: string } }>(
+    '/spaces/:id/categories/reorder',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id } = spaceIdParamSchema.parse(request.params);
+      const body = reorderSchema.parse(request.body ?? {});
+      const categories = await service.reorderCategories(id, request.user.userId, body.order);
+      return reply.status(200).send({ categories });
+    }
+  );
+
   app.post<{ Params: { id: string } }>(
     '/spaces/:id/categories',
     { preHandler: [authenticateRequest] },
@@ -263,6 +276,17 @@ export const spacesRoutes: FastifyPluginAsync<{ service?: SpacesService }> = asy
       const body = createCategorySchema.parse(request.body);
       const category = await service.createCategory(id, request.user.userId, body);
       return reply.status(201).send({ category });
+    }
+  );
+
+  app.post<{ Params: { id: string; catId: string } }>(
+    '/spaces/:id/categories/:catId/channels/reorder',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id, catId } = spaceCategoryParamSchema.parse(request.params);
+      const body = reorderSchema.parse(request.body ?? {});
+      const channels = await service.reorderChannels(id, request.user.userId, catId, body.order);
+      return reply.status(200).send({ channels });
     }
   );
 
@@ -477,6 +501,42 @@ export const spacesRoutes: FastifyPluginAsync<{ service?: SpacesService }> = asy
       const body = resolveMentionsSchema.parse(request.body ?? {});
       const res = await service.resolveMentions(id, body);
       return reply.status(200).send(res);
+    }
+  );
+
+  // Welcome screen config (SPACES-2)
+  app.patch<{ Params: { id: string } }>(
+    '/spaces/:id/welcome',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id } = spaceIdParamSchema.parse(request.params);
+      const body = welcomeScreenSchema.parse(request.body ?? {});
+      const welcomeScreen = await service.updateWelcomeScreen(id, request.user.userId, body);
+      return reply.status(200).send({ welcomeScreen });
+    }
+  );
+
+  app.get<{ Params: { id: string } }>(
+    '/spaces/:id/welcome',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id } = spaceIdParamSchema.parse(request.params);
+      const data = await service.getWelcomeScreen(id, request.user.userId);
+      return reply.status(200).send(data);
+    }
+  );
+
+  // Internal channel metadata (kind, slowModeSeconds) for chat-service
+  app.get<{ Params: { id: string; chId: string } }>(
+    '/internal/spaces/:id/channels/:chId',
+    { preHandler: [authenticateOrInternal] },
+    async (request, reply) => {
+      if (!(request as any).isInternalService) {
+        throw new ForbiddenError('Internal token required', 'forbidden');
+      }
+      const { id, chId } = spaceChannelParamSchema.parse(request.params);
+      const meta = await service.getChannelMeta(id, chId);
+      return reply.status(200).send(meta);
     }
   );
 };

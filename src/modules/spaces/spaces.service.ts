@@ -36,6 +36,7 @@ import {
   type RoleDocument,
   type SpaceDocument,
   type SpaceMuteDocument,
+  type WelcomeScreenConfig,
 } from '../../db/mongo.js';
 import { getRedisClient } from '../../db/redis.js';
 import { env } from '../../config/env.js';
@@ -60,6 +61,7 @@ export interface SpaceResponse {
   ownerId: string;
   memberCount: number;
   defaultRoleId: string;
+  welcomeScreen: WelcomeScreenConfig | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -76,11 +78,12 @@ export interface ChannelResponse {
   id: string;
   spaceId: string;
   categoryId: string | null;
-  kind: 'text' | 'voice';
+  kind: 'text' | 'voice' | 'announcement' | 'forum';
   name: string;
   topic: string | null;
   position: number;
   conversationId: string | null;
+  slowModeSeconds: number;
   permissionOverrides: ChannelPermissionOverride[];
   createdAt: string;
   updatedAt: string;
@@ -396,6 +399,7 @@ export class SpacesService {
       ownerId: doc.ownerId,
       memberCount: doc.memberCount ?? 1,
       defaultRoleId: doc.defaultRoleId,
+      welcomeScreen: doc.welcomeScreen ?? null,
       createdAt: (doc.createdAt instanceof Date ? doc.createdAt : new Date(doc.createdAt)).toISOString(),
       updatedAt: (doc.updatedAt instanceof Date ? doc.updatedAt : new Date(doc.updatedAt)).toISOString(),
     };
@@ -421,6 +425,7 @@ export class SpacesService {
       topic: doc.topic ?? null,
       position: doc.position,
       conversationId: doc.conversationId ?? null,
+      slowModeSeconds: doc.slowModeSeconds ?? 0,
       permissionOverrides: doc.permissionOverrides ?? [],
       createdAt: (doc.createdAt instanceof Date ? doc.createdAt : new Date(doc.createdAt)).toISOString(),
       updatedAt: (doc.updatedAt instanceof Date ? doc.updatedAt : new Date(doc.updatedAt)).toISOString(),
@@ -1517,14 +1522,15 @@ export class SpacesService {
     actorId: string,
     input: {
       name: string;
-      kind: 'text' | 'voice';
+      kind: 'text' | 'voice' | 'announcement' | 'forum';
       categoryId?: string | null;
       topic?: string | null;
       position?: number;
+      slowModeSeconds?: number;
       permissionOverrides?: ChannelPermissionOverride[];
     }
   ): Promise<ChannelResponse> {
-    await this.requireSpacePermission(
+    const resolved = await this.requireSpacePermission(
       spaceId,
       actorId,
       canManageChannels,
@@ -1544,8 +1550,23 @@ export class SpacesService {
     const channelId = channelOid.toString();
 
     let conversationId: string | null = null;
-    if (input.kind === 'text') {
+    if (input.kind !== 'voice') {
       conversationId = await this.provisionChatChannel(spaceId, channelId, input.name);
+    }
+
+    const overrides: ChannelPermissionOverride[] = [...(input.permissionOverrides ?? [])];
+    if (
+      input.kind === 'announcement' &&
+      !overrides.some(
+        (o) => o.targetType === 'role' && o.targetId === resolved.space.defaultRoleId
+      )
+    ) {
+      overrides.unshift({
+        targetType: 'role',
+        targetId: resolved.space.defaultRoleId,
+        allow: '0',
+        deny: PermissionBits.SEND_MESSAGES.toString(),
+      });
     }
 
     const existingCount = await this.channelsCol().countDocuments({ spaceId });
@@ -1559,7 +1580,8 @@ export class SpacesService {
       topic: input.topic ?? null,
       position: input.position ?? existingCount,
       conversationId,
-      permissionOverrides: input.permissionOverrides ?? [],
+      slowModeSeconds: input.slowModeSeconds ?? 0,
+      permissionOverrides: overrides,
       createdAt: now,
       updatedAt: now,
     };
@@ -1588,6 +1610,7 @@ export class SpacesService {
       topic?: string | null;
       categoryId?: string | null;
       position?: number;
+      slowModeSeconds?: number;
       permissionOverrides?: ChannelPermissionOverride[];
     }
   ): Promise<ChannelResponse> {
@@ -1618,6 +1641,7 @@ export class SpacesService {
     if (input.topic !== undefined) update.topic = input.topic;
     if (input.categoryId !== undefined) update.categoryId = input.categoryId;
     if (input.position !== undefined) update.position = input.position;
+    if (input.slowModeSeconds !== undefined) update.slowModeSeconds = input.slowModeSeconds;
     if (input.permissionOverrides !== undefined) update.permissionOverrides = input.permissionOverrides;
 
     const updated = await this.channelsCol().findOneAndUpdate(
@@ -1627,6 +1651,15 @@ export class SpacesService {
     );
     if (!updated) {
       throw new NotFoundError('Channel not found', 'channel_not_found');
+    }
+
+    const redis = this.getOptionalRedis();
+    if (redis) {
+      try {
+        await redis.del(`space:ch_cfg:${spaceId}:${channelId}`);
+      } catch {
+        // Non-blocking
+      }
     }
 
     if (input.permissionOverrides !== undefined) {
@@ -2198,6 +2231,167 @@ export class SpacesService {
     } catch {
       return { channels: [], spaceUnreadCount: 0, spaceHasMention: false };
     }
+  }
+
+  async updateWelcomeScreen(
+    spaceId: string,
+    actorId: string,
+    input: WelcomeScreenConfig
+  ): Promise<WelcomeScreenConfig> {
+    await this.requireSpacePermission(spaceId, actorId, canManageSpace);
+
+    if (input.channels.length > 0) {
+      const validIds = new Set(
+        (await this.channelsCol().find({ spaceId }, { projection: { _id: 1 } }).toArray()).map((c) =>
+          c._id.toString()
+        )
+      );
+      for (const chId of input.channels) {
+        if (!validIds.has(chId)) {
+          throw new BadRequestError(`Channel ${chId} does not belong to this space`, 'invalid_channel');
+        }
+      }
+    }
+
+    const oid = this.parseObjectId(spaceId, 'Space');
+    const welcomeScreen: WelcomeScreenConfig = {
+      enabled: input.enabled,
+      title: input.title,
+      description: input.description,
+      channels: input.channels,
+      questions: input.questions,
+    };
+
+    const updated = await this.spacesCol().findOneAndUpdate(
+      { _id: oid },
+      { $set: { welcomeScreen, updatedAt: new Date() } },
+      { returnDocument: 'after' }
+    );
+    if (!updated) {
+      throw new NotFoundError('Space not found', 'space_not_found');
+    }
+
+    await this.publisher.publishSpaceUpdated(spaceId, actorId);
+    return updated.welcomeScreen ?? welcomeScreen;
+  }
+
+  async getWelcomeScreen(
+    spaceId: string,
+    viewerId: string
+  ): Promise<{
+    welcomeScreen: WelcomeScreenConfig | null;
+    channels: ChannelResponse[];
+  }> {
+    const resolved = await this.resolveEffectivePermissions(spaceId, viewerId);
+    if (!resolved.isMember) {
+      throw new ForbiddenError('You are not a member of this space', 'not_a_member');
+    }
+
+    const welcomeScreen = resolved.space.welcomeScreen ?? null;
+    const allChannels = await this.listChannels(spaceId, viewerId);
+    const featured =
+      welcomeScreen && welcomeScreen.channels.length > 0
+        ? allChannels.filter((c) => welcomeScreen.channels.includes(c.id))
+        : allChannels;
+
+    return {
+      welcomeScreen,
+      channels: featured,
+    };
+  }
+
+  async reorderCategories(
+    spaceId: string,
+    actorId: string,
+    order: string[]
+  ): Promise<CategoryResponse[]> {
+    await this.requireSpacePermission(
+      spaceId,
+      actorId,
+      canManageChannels,
+      'missing_permission',
+      'Missing MANAGE_CHANNELS permission'
+    );
+
+    const existing = await this.categoriesCol().find({ spaceId }).toArray();
+    const existingSet = new Set(existing.map((c) => c._id.toString()));
+
+    for (let i = 0; i < order.length; i++) {
+      const catId = order[i];
+      if (!catId || !existingSet.has(catId)) {
+        throw new BadRequestError(`Category ${catId} does not belong to this space`, 'invalid_category');
+      }
+      await this.categoriesCol().updateOne(
+        { _id: new ObjectId(catId), spaceId },
+        { $set: { position: i } }
+      );
+    }
+
+    const updated = await this.categoriesCol().find({ spaceId }).sort({ position: 1 }).toArray();
+    return updated.map((c) => this.formatCategory(c));
+  }
+
+  async reorderChannels(
+    spaceId: string,
+    actorId: string,
+    catId: string,
+    order: string[]
+  ): Promise<ChannelResponse[]> {
+    await this.requireSpacePermission(
+      spaceId,
+      actorId,
+      canManageChannels,
+      'missing_permission',
+      'Missing MANAGE_CHANNELS permission'
+    );
+
+    const targetCategoryId = catId === 'uncategorized' ? null : catId;
+    if (targetCategoryId) {
+      const catOid = this.parseObjectId(targetCategoryId, 'Category');
+      const cat = await this.categoriesCol().findOne({ _id: catOid, spaceId });
+      if (!cat) {
+        throw new NotFoundError('Category not found', 'category_not_found');
+      }
+    }
+
+    const existing = await this.channelsCol().find({ spaceId }).toArray();
+    const existingSet = new Set(existing.map((c) => c._id.toString()));
+
+    for (let i = 0; i < order.length; i++) {
+      const chId = order[i];
+      if (!chId || !existingSet.has(chId)) {
+        throw new BadRequestError(`Channel ${chId} does not belong to this space`, 'invalid_channel');
+      }
+      await this.channelsCol().updateOne(
+        { _id: new ObjectId(chId), spaceId },
+        { $set: { categoryId: targetCategoryId, position: i, updatedAt: new Date() } }
+      );
+    }
+
+    const updated = await this.channelsCol().find({ spaceId }).sort({ position: 1 }).toArray();
+    return updated.map((c) => this.formatChannel(c));
+  }
+
+  async getChannelMeta(spaceId: string, channelId: string): Promise<{
+    id: string;
+    spaceId: string;
+    kind: 'text' | 'voice' | 'announcement' | 'forum';
+    slowModeSeconds: number;
+    conversationId: string | null;
+  }> {
+    await this.requireSpace(spaceId);
+    const chOid = this.parseObjectId(channelId, 'Channel');
+    const channel = await this.channelsCol().findOne({ _id: chOid, spaceId });
+    if (!channel) {
+      throw new NotFoundError('Channel not found', 'channel_not_found');
+    }
+    return {
+      id: channel._id.toString(),
+      spaceId: channel.spaceId,
+      kind: channel.kind,
+      slowModeSeconds: channel.slowModeSeconds ?? 0,
+      conversationId: channel.conversationId ?? null,
+    };
   }
 }
 
