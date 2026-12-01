@@ -19,6 +19,8 @@ export interface SpaceDocument {
   memberCount: number;
   defaultRoleId: string;
   welcomeScreen?: WelcomeScreenConfig | null;
+  afkChannelId?: string | null;
+  afkTimeoutSeconds?: number;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -106,6 +108,15 @@ export interface SpaceMuteDocument {
   createdAt: Date;
 }
 
+export interface VoicePreferencesDocument {
+  _id?: any;
+  userId: string;
+  pushToTalk: boolean;
+  pttKey: string;
+  afkAutoMove: boolean;
+  updatedAt: Date;
+}
+
 let client: MongoClient | null = null;
 let db: Db | null = null;
 
@@ -164,6 +175,10 @@ export async function initMongoIndexes(database: Db): Promise<void> {
     { unique: true, name: 'idx_space_mutes_user_target_unique' }
   );
   await spaceMutes.createIndex({ userId: 1 }, { name: 'idx_space_mutes_userId' });
+
+  await database
+    .collection<VoicePreferencesDocument>('voice_preferences')
+    .createIndex({ userId: 1 }, { unique: true, name: 'idx_voice_prefs_userId_unique' });
 }
 
 export function getDb(): Db {
@@ -229,4 +244,10 @@ export function getInvitesCollection(dbInstance?: Db): Collection<InviteDocument
 
 export function getSpaceMutesCollection(dbInstance?: Db): Collection<SpaceMuteDocument> {
   return (dbInstance ?? getDb()).collection<SpaceMuteDocument>('space_mutes');
+}
+
+export function getVoicePreferencesCollection(
+  dbInstance?: Db
+): Collection<VoicePreferencesDocument> {
+  return (dbInstance ?? getDb()).collection<VoicePreferencesDocument>('voice_preferences');
 }

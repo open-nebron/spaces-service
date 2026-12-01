@@ -277,3 +277,33 @@ export const editCategorySchema = z.object({
     .optional(),
   position: z.number().int().min(0).max(1000).optional(),
 });
+
+export const updateAfkSchema = z.object({
+  channelId: z.string().regex(/^[0-9a-fA-F]{24}$/, 'Invalid channel ID format').nullable(),
+  timeoutSeconds: z.number().int().min(60).max(3600).optional().default(300),
+});
+
+export const moderateVoiceParticipantSchema = z
+  .object({
+    serverMuted: z.boolean().optional(),
+    serverDeafened: z.boolean().optional(),
+  })
+  .refine(
+    (d) => d.serverMuted !== undefined || d.serverDeafened !== undefined,
+    'Provide serverMuted or serverDeafened'
+  );
+
+export const updateVoicePreferencesSchema = z
+  .object({
+    pushToTalk: z.boolean().optional(),
+    pttKey: z.string().trim().min(1).max(32).optional(),
+    afkAutoMove: z.boolean().optional(),
+  })
+  .refine(
+    (d) => d.pushToTalk !== undefined || d.pttKey !== undefined || d.afkAutoMove !== undefined,
+    'At least one preference field is required'
+  );
+
+export const singleUserIdParamSchema = z.object({
+  userId: z.string().refine(isValidUserId, 'Invalid user ID format'),
+});

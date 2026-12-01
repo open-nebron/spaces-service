@@ -14,16 +14,20 @@ import {
   editRoleSchema,
   editSpaceSchema,
   membersQuerySchema,
+  moderateVoiceParticipantSchema,
   muteBodySchema,
   reorderSchema,
   resolveMentionsSchema,
+  singleUserIdParamSchema,
   spaceCategoryParamSchema,
   spaceChannelParamSchema,
   spaceChannelUserParamSchema,
   spaceIdParamSchema,
   spaceRoleParamSchema,
   spaceUserParamSchema,
+  updateAfkSchema,
   updateNicknameSchema,
+  updateVoicePreferencesSchema,
   welcomeScreenSchema,
 } from './spaces.schema.js';
 import { SpacesService, defaultSpacesService } from './spaces.service.js';
@@ -365,6 +369,78 @@ export const spacesRoutes: FastifyPluginAsync<{ service?: SpacesService }> = asy
     }
   );
 
+  // Voice channel leave notification (clears Redis voice participant & space mod state)
+  app.post<{ Params: { id: string; chId: string } }>(
+    '/spaces/:id/channels/:chId/voice/leave',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id, chId } = spaceChannelParamSchema.parse(request.params);
+      await service.leaveVoiceChannel(id, chId, request.user.userId);
+      return reply.status(204).send();
+    }
+  );
+
+  // Voice channel participant list / state (cached 5s)
+  app.get<{ Params: { id: string; chId: string } }>(
+    '/spaces/:id/channels/:chId/voice-state',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id, chId } = spaceChannelParamSchema.parse(request.params);
+      const state = await service.getVoiceState(id, chId, request.user.userId);
+      return reply.status(200).send(state);
+    }
+  );
+
+  // Admin server-mute / server-deafen participant (MUTE_MEMBERS / DEAFEN_MEMBERS)
+  app.post<{ Params: { id: string; chId: string; userId: string } }>(
+    '/spaces/:id/channels/:chId/voice/participants/:userId/moderate',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id, chId, userId } = spaceChannelUserParamSchema.parse(request.params);
+      const body = moderateVoiceParticipantSchema.parse(request.body ?? {});
+      const result = await service.moderateVoiceParticipant(
+        id,
+        chId,
+        userId,
+        request.user.userId,
+        body
+      );
+      return reply.status(200).send(result);
+    }
+  );
+
+  // AFK channel configuration (MANAGE_SPACE)
+  app.patch<{ Params: { id: string } }>(
+    '/spaces/:id/afk',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id } = spaceIdParamSchema.parse(request.params);
+      const body = updateAfkSchema.parse(request.body ?? {});
+      const afk = await service.updateAfkConfig(id, request.user.userId, body);
+      return reply.status(200).send(afk);
+    }
+  );
+
+  // User voice preferences (PTT + AFK opt-out)
+  app.get(
+    '/users/me/voice-preferences',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const prefs = await service.getVoicePreferences(request.user.userId);
+      return reply.status(200).send(prefs);
+    }
+  );
+
+  app.patch(
+    '/users/me/voice-preferences',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const body = updateVoicePreferencesSchema.parse(request.body ?? {});
+      const prefs = await service.updateVoicePreferences(request.user.userId, body);
+      return reply.status(200).send(prefs);
+    }
+  );
+
   // Permissions evaluation (accessible via INTERNAL_TOKEN from chat/voice services OR authenticated space member)
   app.get<{ Params: { id: string; userId: string } }>(
     '/spaces/:id/permissions/:userId',
@@ -537,6 +613,34 @@ export const spacesRoutes: FastifyPluginAsync<{ service?: SpacesService }> = asy
       const { id, chId } = spaceChannelParamSchema.parse(request.params);
       const meta = await service.getChannelMeta(id, chId);
       return reply.status(200).send(meta);
+    }
+  );
+
+  // Internal AFK config for voice-service monitor
+  app.get<{ Params: { id: string } }>(
+    '/internal/spaces/:id/afk',
+    { preHandler: [authenticateOrInternal] },
+    async (request, reply) => {
+      if (!(request as any).isInternalService) {
+        throw new ForbiddenError('Internal token required', 'forbidden');
+      }
+      const { id } = spaceIdParamSchema.parse(request.params);
+      const cfg = await service.getAfkConfigInternal(id);
+      return reply.status(200).send(cfg);
+    }
+  );
+
+  // Internal user voice preferences for voice-service AFK monitor
+  app.get<{ Params: { userId: string } }>(
+    '/internal/users/:userId/voice-preferences',
+    { preHandler: [authenticateOrInternal] },
+    async (request, reply) => {
+      if (!(request as any).isInternalService) {
+        throw new ForbiddenError('Internal token required', 'forbidden');
+      }
+      const { userId } = singleUserIdParamSchema.parse(request.params);
+      const prefs = await service.getVoicePreferences(userId);
+      return reply.status(200).send(prefs);
     }
   );
 };

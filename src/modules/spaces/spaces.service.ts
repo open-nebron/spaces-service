@@ -10,6 +10,8 @@ import {
   canManageNicknames,
   canManageRoles,
   canManageSpace,
+  canMuteMembers,
+  canDeafenMembers,
   canView,
   hasPermission,
   isAdministrator,
@@ -27,6 +29,7 @@ import {
   getRolesCollection,
   getSpaceMutesCollection,
   getSpacesCollection,
+  getVoicePreferencesCollection,
   type BanDocument,
   type CategoryDocument,
   type ChannelDocument,
@@ -36,6 +39,7 @@ import {
   type RoleDocument,
   type SpaceDocument,
   type SpaceMuteDocument,
+  type VoicePreferencesDocument,
   type WelcomeScreenConfig,
 } from '../../db/mongo.js';
 import { getRedisClient } from '../../db/redis.js';
@@ -62,6 +66,8 @@ export interface SpaceResponse {
   memberCount: number;
   defaultRoleId: string;
   welcomeScreen: WelcomeScreenConfig | null;
+  afkChannelId: string | null;
+  afkTimeoutSeconds: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -216,6 +222,9 @@ export class SpacesService {
   }
   private mutesCol() {
     return getSpaceMutesCollection(this.db);
+  }
+  private voicePrefsCol() {
+    return getVoicePreferencesCollection(this.db);
   }
 
   private async fetchUserSummaries(
@@ -400,6 +409,8 @@ export class SpacesService {
       memberCount: doc.memberCount ?? 1,
       defaultRoleId: doc.defaultRoleId,
       welcomeScreen: doc.welcomeScreen ?? null,
+      afkChannelId: doc.afkChannelId ?? null,
+      afkTimeoutSeconds: doc.afkTimeoutSeconds ?? 300,
       createdAt: (doc.createdAt instanceof Date ? doc.createdAt : new Date(doc.createdAt)).toISOString(),
       updatedAt: (doc.updatedAt instanceof Date ? doc.updatedAt : new Date(doc.updatedAt)).toISOString(),
     };
@@ -1768,7 +1779,19 @@ export class SpacesService {
     spaceId: string,
     channelId: string,
     userId: string
-  ): Promise<{ token: string; roomName: string; room_name: string; livekitUrl: string }> {
+  ): Promise<{
+    token: string;
+    roomName: string;
+    room_name: string;
+    livekitUrl: string;
+    canPublish: boolean;
+    canPublishVideo?: boolean;
+    videoLimitReached?: boolean;
+    videoLimit?: number;
+    serverMuted?: boolean;
+    serverDeafened?: boolean;
+    isAfkChannel?: boolean;
+  }> {
     const resolved = await this.resolveEffectivePermissions(spaceId, userId, channelId);
     if (!resolved.isMember) {
       throw new ForbiddenError('You are not a member of this space', 'not_a_member');
@@ -1779,6 +1802,9 @@ export class SpacesService {
     if (!canView(resolved.permissions) || !canConnectVoice(resolved.permissions)) {
       throw new ForbiddenError('Missing CONNECT permission for voice channel', 'missing_permission');
     }
+
+    const space = await this.requireSpace(spaceId);
+    const isAfkChannel = space.afkChannelId === channelId;
 
     let res: Response;
     try {
@@ -1792,7 +1818,7 @@ export class SpacesService {
             'x-internal-token': this.internalToken,
             'Content-Type': 'application/json',
           },
-          body: JSON.stringify({ userId }),
+          body: JSON.stringify({ userId, isAfkChannel }),
           signal: AbortSignal.timeout(4000),
         }
       );
@@ -1807,12 +1833,290 @@ export class SpacesService {
       );
     }
 
-    return (await res.json()) as {
+    const data = (await res.json()) as {
       token: string;
       roomName: string;
       room_name: string;
       livekitUrl: string;
+      canPublish: boolean;
+      canPublishVideo?: boolean;
+      videoLimitReached?: boolean;
+      videoLimit?: number;
+      serverMuted?: boolean;
+      serverDeafened?: boolean;
     };
+
+    const redis = this.getOptionalRedis();
+    if (redis) {
+      await redis.del(`space:voice_state:${spaceId}:${channelId}`).catch(() => undefined);
+    }
+
+    return {
+      ...data,
+      isAfkChannel,
+    };
+  }
+
+  async leaveVoiceChannel(spaceId: string, channelId: string, userId: string): Promise<void> {
+    const resolved = await this.resolveEffectivePermissions(spaceId, userId, channelId);
+    if (!resolved.isMember) {
+      throw new ForbiddenError('You are not a member of this space', 'not_a_member');
+    }
+    try {
+      await fetch(
+        `${this.voiceUrl}/internal/spaces/${encodeURIComponent(spaceId)}/channels/${encodeURIComponent(
+          channelId
+        )}/leave`,
+        {
+          method: 'POST',
+          headers: {
+            'x-internal-token': this.internalToken,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ userId }),
+          signal: AbortSignal.timeout(3000),
+        }
+      );
+    } catch {
+      // Non-fatal
+    }
+    const redis = this.getOptionalRedis();
+    if (redis) {
+      await redis.del(`space:voice_state:${spaceId}:${channelId}`).catch(() => undefined);
+    }
+  }
+
+  async getVoiceState(
+    spaceId: string,
+    channelId: string,
+    userId: string
+  ): Promise<{ participants: any[]; count: number; videoLimit: number }> {
+    const resolved = await this.resolveEffectivePermissions(spaceId, userId, channelId);
+    if (!resolved.isMember || !canView(resolved.permissions)) {
+      throw new ForbiddenError('Missing VIEW_CHANNEL permission', 'missing_permission');
+    }
+    if (!resolved.channel || resolved.channel.kind !== 'voice') {
+      throw new BadRequestError('Channel is not a voice channel', 'not_voice_channel');
+    }
+
+    const redis = this.getOptionalRedis();
+    const cacheKey = `space:voice_state:${spaceId}:${channelId}`;
+    if (redis) {
+      try {
+        const cached = await redis.get(cacheKey);
+        if (cached) {
+          return JSON.parse(cached);
+        }
+      } catch {
+        // Fallback to live call
+      }
+    }
+
+    let res: Response;
+    try {
+      res = await fetch(
+        `${this.voiceUrl}/internal/spaces/${encodeURIComponent(spaceId)}/channels/${encodeURIComponent(
+          channelId
+        )}/voice-participants`,
+        {
+          method: 'GET',
+          headers: {
+            'x-internal-token': this.internalToken,
+            'Content-Type': 'application/json',
+          },
+          signal: AbortSignal.timeout(3000),
+        }
+      );
+    } catch {
+      throw new ServiceUnavailableError('Voice service unavailable', 'voice_service_unavailable');
+    }
+
+    if (!res.ok) {
+      throw new ServiceUnavailableError(
+        `Voice service returned HTTP ${res.status}`,
+        'voice_service_unavailable'
+      );
+    }
+
+    const payload = (await res.json()) as { participants?: any[]; count?: number };
+    const result = {
+      participants: payload.participants || [],
+      count: payload.count ?? (payload.participants?.length || 0),
+      videoLimit: 25,
+    };
+
+    if (redis) {
+      await redis.set(cacheKey, JSON.stringify(result), 'EX', 5).catch(() => undefined);
+    }
+    return result;
+  }
+
+  async moderateVoiceParticipant(
+    spaceId: string,
+    channelId: string,
+    targetUserId: string,
+    actorUserId: string,
+    patch: { serverMuted?: boolean; serverDeafened?: boolean }
+  ): Promise<{ ok: boolean; serverMuted: boolean; serverDeafened: boolean }> {
+    const actor = await this.resolveEffectivePermissions(spaceId, actorUserId, channelId);
+    if (!actor.isMember) {
+      throw new ForbiddenError('You are not a member of this space', 'not_a_member');
+    }
+    if (!actor.channel || actor.channel.kind !== 'voice') {
+      throw new BadRequestError('Channel is not a voice channel', 'not_voice_channel');
+    }
+    if (!actor.isOwner) {
+      if (patch.serverMuted !== undefined && !canMuteMembers(actor.permissions)) {
+        throw new ForbiddenError('Missing MUTE_MEMBERS permission', 'missing_permission');
+      }
+      if (
+        patch.serverDeafened !== undefined &&
+        !canDeafenMembers(actor.permissions) &&
+        !canMuteMembers(actor.permissions)
+      ) {
+        throw new ForbiddenError('Missing DEAFEN_MEMBERS or MUTE_MEMBERS permission', 'missing_permission');
+      }
+    }
+
+    let res: Response;
+    try {
+      res = await fetch(
+        `${this.voiceUrl}/internal/spaces/${encodeURIComponent(spaceId)}/channels/${encodeURIComponent(
+          channelId
+        )}/participants/${encodeURIComponent(targetUserId)}/moderate`,
+        {
+          method: 'POST',
+          headers: {
+            'x-internal-token': this.internalToken,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(patch),
+          signal: AbortSignal.timeout(4000),
+        }
+      );
+    } catch {
+      throw new ServiceUnavailableError('Voice service unavailable', 'voice_service_unavailable');
+    }
+
+    if (!res.ok) {
+      throw new ServiceUnavailableError(
+        `Voice service returned HTTP ${res.status}`,
+        'voice_service_unavailable'
+      );
+    }
+
+    const redis = this.getOptionalRedis();
+    if (redis) {
+      await redis.del(`space:voice_state:${spaceId}:${channelId}`).catch(() => undefined);
+    }
+
+    return (await res.json()) as { ok: boolean; serverMuted: boolean; serverDeafened: boolean };
+  }
+
+  async updateAfkConfig(
+    spaceId: string,
+    actorId: string,
+    input: { channelId: string | null; timeoutSeconds: number }
+  ): Promise<{ afkChannelId: string | null; afkTimeoutSeconds: number }> {
+    await this.requireSpacePermission(
+      spaceId,
+      actorId,
+      canManageSpace,
+      'missing_permission',
+      'Missing MANAGE_SPACE permission'
+    );
+
+    if (input.channelId) {
+      const chOid = this.parseObjectId(input.channelId, 'Channel');
+      const ch = await this.channelsCol().findOne({ _id: chOid, spaceId });
+      if (!ch || ch.kind !== 'voice') {
+        throw new BadRequestError(
+          'AFK channel must be a voice channel in this space',
+          'invalid_afk_channel'
+        );
+      }
+    }
+
+    await this.spacesCol().updateOne(
+      { _id: new ObjectId(spaceId) },
+      {
+        $set: {
+          afkChannelId: input.channelId,
+          afkTimeoutSeconds: input.timeoutSeconds,
+          updatedAt: new Date(),
+        },
+      }
+    );
+
+    const redis = this.getOptionalRedis();
+    if (redis) {
+      await redis.del(`space:afk_cfg:${spaceId}`).catch(() => undefined);
+    }
+
+    return {
+      afkChannelId: input.channelId,
+      afkTimeoutSeconds: input.timeoutSeconds,
+    };
+  }
+
+  async getAfkConfigInternal(
+    spaceId: string
+  ): Promise<{ afkChannelId: string | null; afkTimeoutSeconds: number }> {
+    const space = await this.requireSpace(spaceId);
+    return {
+      afkChannelId: space.afkChannelId ?? null,
+      afkTimeoutSeconds: space.afkTimeoutSeconds ?? 300,
+    };
+  }
+
+  async getVoicePreferences(userId: string): Promise<{
+    userId: string;
+    pushToTalk: boolean;
+    pttKey: string;
+    afkAutoMove: boolean;
+  }> {
+    const doc = await this.voicePrefsCol().findOne({ userId });
+    return {
+      userId,
+      pushToTalk: doc?.pushToTalk ?? false,
+      pttKey: doc?.pttKey ?? '`',
+      afkAutoMove: doc?.afkAutoMove ?? true,
+    };
+  }
+
+  async updateVoicePreferences(
+    userId: string,
+    patch: { pushToTalk?: boolean; pttKey?: string; afkAutoMove?: boolean }
+  ): Promise<{
+    userId: string;
+    pushToTalk: boolean;
+    pttKey: string;
+    afkAutoMove: boolean;
+  }> {
+    const current = await this.getVoicePreferences(userId);
+    const next = {
+      pushToTalk: patch.pushToTalk ?? current.pushToTalk,
+      pttKey: patch.pttKey ?? current.pttKey,
+      afkAutoMove: patch.afkAutoMove ?? current.afkAutoMove,
+    };
+    await this.voicePrefsCol().updateOne(
+      { userId },
+      {
+        $set: {
+          userId,
+          ...next,
+          updatedAt: new Date(),
+        },
+      },
+      { upsert: true }
+    );
+    const redis = this.getOptionalRedis();
+    if (redis) {
+      await redis
+        .set(`voice:pref:${userId}`, JSON.stringify(next), 'EX', 60)
+        .catch(() => undefined);
+    }
+    return { userId, ...next };
   }
 
   /**
