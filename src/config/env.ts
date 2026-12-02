@@ -16,6 +16,13 @@ const envSchema = z.object({
   ALLOWED_ORIGINS: z.string().default('http://localhost:3000,http://localhost:8081'),
   NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
   LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
+  R2_ACCOUNT_ID: z.string().optional(),
+  R2_ENDPOINT: z.string().default('http://localhost:9000'),
+  R2_CLIENT_ENDPOINT: z.string().optional(),
+  R2_ACCESS_KEY_ID: z.string().default('minioadmin'),
+  R2_SECRET_ACCESS_KEY: z.string().default('minioadmin'),
+  R2_BUCKET: z.string().default('nebron-media'),
+  R2_PUBLIC_BASE_URL: z.string().default('https://media.nebron.com'),
 });
 
 export type SpacesEnv = z.infer<typeof envSchema>;

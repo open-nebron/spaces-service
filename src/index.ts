@@ -1,8 +1,9 @@
 import { env } from './config/env.js';
-import { connectMongo, closeMongo } from './db/mongo.js';
+import { connectMongo, closeMongo, getDb } from './db/mongo.js';
 import { getRedisClient, closeRedis } from './db/redis.js';
 import { jwksService } from './auth/jwks.js';
 import { buildApp } from './app.js';
+import { startSpaceAnalyticsScheduler } from './jobs/space-analytics.js';
 
 async function bootstrap() {
   console.log('[SpacesService] Starting Nebron Spaces Service...');
@@ -32,6 +33,7 @@ async function bootstrap() {
   }
 
   const app = await buildApp();
+  const analyticsScheduler = startSpaceAnalyticsScheduler(getDb());
 
   try {
     await app.listen({ port: env.PORT, host: '0.0.0.0' });
@@ -45,6 +47,7 @@ async function bootstrap() {
   for (const signal of signals) {
     process.on(signal, async () => {
       try {
+        analyticsScheduler.stop();
         await app.close();
         jwksService.stopBackgroundRefresh();
         await closeMongo();

@@ -9,12 +9,17 @@ export interface WelcomeScreenConfig {
   questions: string[];
 }
 
+export type SpaceVisibility = 'public' | 'unlisted' | 'private';
+
 export interface SpaceDocument {
   _id?: any;
   name: string;
   iconKey: string | null;
   bannerKey: string | null;
   description: string | null;
+  visibility?: SpaceVisibility;
+  category?: string | null;
+  verified?: boolean;
   ownerId: string;
   memberCount: number;
   defaultRoleId: string;
@@ -87,6 +92,11 @@ export interface BanDocument {
   createdAt: Date;
 }
 
+export interface InviteUsedByEntry {
+  userId: string;
+  joinedAt: Date;
+}
+
 export interface InviteDocument {
   _id?: any;
   spaceId: string;
@@ -94,6 +104,7 @@ export interface InviteDocument {
   createdBy: string;
   maxUses: number | null;
   uses: number;
+  usedBy?: InviteUsedByEntry[];
   expiresAt: Date | null;
   revokedAt: Date | null;
   createdAt: Date;
@@ -115,6 +126,57 @@ export interface VoicePreferencesDocument {
   pttKey: string;
   afkAutoMove: boolean;
   updatedAt: Date;
+}
+
+export type JoinRequestStatus = 'pending' | 'accepted' | 'rejected';
+
+export interface SpaceJoinRequestDocument {
+  _id?: any;
+  spaceId: string;
+  userId: string;
+  status: JoinRequestStatus;
+  createdAt: Date;
+  reviewedAt: Date | null;
+  reviewedBy: string | null;
+  rejectionReason: string | null;
+}
+
+export interface SpaceAuditLogDocument {
+  _id?: any;
+  spaceId: string;
+  actorId: string;
+  action: string;
+  target: string;
+  targetId: string | null;
+  metadata?: Record<string, unknown>;
+  createdAt: Date;
+}
+
+export interface SpaceDailyStatsDocument {
+  _id?: any;
+  spaceId: string;
+  date: string; // YYYY-MM-DD
+  members: { total: number; new: number; active: number };
+  messages: {
+    total: number;
+    perChannel: Array<{ channelId: string; count: number; uniqueAuthors?: number }>;
+  };
+  voiceMinutes: number;
+  reactions: number;
+  joins: number;
+  leaves: number;
+  hourlyActive?: number[];
+  updatedAt: Date;
+}
+
+export interface SpaceEmojiDocument {
+  _id?: any;
+  spaceId: string;
+  name: string;
+  imageKey: string;
+  imageUrl: string;
+  uploadedBy: string;
+  createdAt: Date;
 }
 
 let client: MongoClient | null = null;
@@ -140,7 +202,16 @@ export async function connectMongo(url: string = env.MONGO_URL): Promise<{ clien
 }
 
 export async function initMongoIndexes(database: Db): Promise<void> {
-  await database.collection<SpaceDocument>('spaces').createIndex({ ownerId: 1 }, { name: 'idx_spaces_ownerId' });
+  const spaces = database.collection<SpaceDocument>('spaces');
+  await spaces.createIndex({ ownerId: 1 }, { name: 'idx_spaces_ownerId' });
+  await spaces.createIndex(
+    { visibility: 1, memberCount: -1 },
+    { name: 'idx_spaces_visibility_members' }
+  );
+  await spaces.createIndex(
+    { name: 'text', description: 'text' },
+    { name: 'idx_spaces_text_search' }
+  );
 
   await database.collection<CategoryDocument>('categories').createIndex(
     { spaceId: 1, position: 1 },
@@ -179,6 +250,46 @@ export async function initMongoIndexes(database: Db): Promise<void> {
   await database
     .collection<VoicePreferencesDocument>('voice_preferences')
     .createIndex({ userId: 1 }, { unique: true, name: 'idx_voice_prefs_userId_unique' });
+
+  const joinRequests = database.collection<SpaceJoinRequestDocument>('space_join_requests');
+  await joinRequests.createIndex(
+    { spaceId: 1, status: 1, createdAt: -1 },
+    { name: 'idx_join_requests_space_status_created' }
+  );
+  await joinRequests.createIndex(
+    { userId: 1, spaceId: 1, status: 1 },
+    {
+      unique: true,
+      partialFilterExpression: { status: 'pending' },
+      name: 'idx_join_requests_pending_unique',
+    }
+  );
+
+  const auditLogs = database.collection<SpaceAuditLogDocument>('space_audit_log');
+  await auditLogs.createIndex(
+    { createdAt: 1 },
+    { expireAfterSeconds: 90 * 86400, name: 'idx_audit_log_ttl_90d' }
+  );
+  await auditLogs.createIndex(
+    { spaceId: 1, createdAt: -1 },
+    { name: 'idx_audit_log_space_created' }
+  );
+  await auditLogs.createIndex(
+    { spaceId: 1, actorId: 1, createdAt: -1 },
+    { name: 'idx_audit_log_space_actor_created' }
+  );
+  await auditLogs.createIndex(
+    { spaceId: 1, action: 1, createdAt: -1 },
+    { name: 'idx_audit_log_space_action_created' }
+  );
+
+  await database
+    .collection<SpaceDailyStatsDocument>('space_daily_stats')
+    .createIndex({ spaceId: 1, date: 1 }, { unique: true, name: 'idx_daily_stats_space_date' });
+
+  await database
+    .collection<SpaceEmojiDocument>('space_emojis')
+    .createIndex({ spaceId: 1, name: 1 }, { unique: true, name: 'idx_space_emojis_space_name' });
 }
 
 export function getDb(): Db {
@@ -250,4 +361,22 @@ export function getVoicePreferencesCollection(
   dbInstance?: Db
 ): Collection<VoicePreferencesDocument> {
   return (dbInstance ?? getDb()).collection<VoicePreferencesDocument>('voice_preferences');
+}
+
+export function getJoinRequestsCollection(
+  dbInstance?: Db
+): Collection<SpaceJoinRequestDocument> {
+  return (dbInstance ?? getDb()).collection<SpaceJoinRequestDocument>('space_join_requests');
+}
+
+export function getAuditLogCollection(dbInstance?: Db): Collection<SpaceAuditLogDocument> {
+  return (dbInstance ?? getDb()).collection<SpaceAuditLogDocument>('space_audit_log');
+}
+
+export function getDailyStatsCollection(dbInstance?: Db): Collection<SpaceDailyStatsDocument> {
+  return (dbInstance ?? getDb()).collection<SpaceDailyStatsDocument>('space_daily_stats');
+}
+
+export function getSpaceEmojisCollection(dbInstance?: Db): Collection<SpaceEmojiDocument> {
+  return (dbInstance ?? getDb()).collection<SpaceEmojiDocument>('space_emojis');
 }

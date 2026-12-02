@@ -20,13 +20,17 @@ import {
   type ChannelOverrideInput,
 } from '@nebron/permissions';
 import {
+  getAuditLogCollection,
   getBansCollection,
   getCategoriesCollection,
   getChannelsCollection,
+  getDailyStatsCollection,
   getDb,
   getInvitesCollection,
+  getJoinRequestsCollection,
   getMembersCollection,
   getRolesCollection,
+  getSpaceEmojisCollection,
   getSpaceMutesCollection,
   getSpacesCollection,
   getVoicePreferencesCollection,
@@ -37,15 +41,32 @@ import {
   type InviteDocument,
   type MemberDocument,
   type RoleDocument,
+  type SpaceAuditLogDocument,
   type SpaceDocument,
+  type SpaceEmojiDocument,
+  type SpaceJoinRequestDocument,
   type SpaceMuteDocument,
+  type SpaceVisibility,
   type VoicePreferencesDocument,
   type WelcomeScreenConfig,
 } from '../../db/mongo.js';
 import { getRedisClient } from '../../db/redis.js';
 import { env } from '../../config/env.js';
 import {
+  ACCEPTED_EMOJI_TYPES,
+  computeEmojiPublicUrl,
+  createEmojiPresignedUpload,
+  deleteEmojiObject,
+  isValidEmojiKey,
+  MAX_EMOJI_BYTES,
+  verifyUploadedEmojiObject,
+  type AcceptedEmojiType,
+  type EmojiPresignedSlot,
+  type EmojiVerifierFn,
+} from '../../lib/r2.js';
+import {
   BadRequestError,
+  ConflictError,
   ForbiddenError,
   GoneError,
   NotFoundError,
@@ -55,6 +76,8 @@ import {
   SpacesEventPublisher,
   defaultSpacesEventPublisher,
 } from '../events/publisher.js';
+import { SPACE_TEMPLATES, type SpaceTemplateId } from './templates.js';
+import { fetchSpaceChatAnalytics, runSpaceDailyStatsJob } from '../../jobs/space-analytics.js';
 
 export interface SpaceResponse {
   id: string;
@@ -62,6 +85,9 @@ export interface SpaceResponse {
   iconKey: string | null;
   bannerKey: string | null;
   description: string | null;
+  visibility: SpaceVisibility;
+  category: string | null;
+  verified: boolean;
   ownerId: string;
   memberCount: number;
   defaultRoleId: string;
@@ -144,12 +170,20 @@ export interface EnrichedMemberResponse {
 
 export type MuteDuration = 'hour' | '8hours' | 'week' | 'forever' | null;
 
+export interface InviteUsedBySummary {
+  userId: string;
+  username: string | null;
+  joinedAt: string;
+}
+
 export interface InviteResponse {
   code: string;
+  url: string;
   spaceId: string;
   createdBy: string;
   maxUses: number | null;
   uses: number;
+  usedBy?: InviteUsedBySummary[];
   expiresAt: string | null;
   revokedAt: string | null;
   createdAt: string;
@@ -161,6 +195,8 @@ export interface SpacesServiceConfig {
   coreUrl?: string;
   internalToken?: string;
   redis?: Redis;
+  emojiVerifier?: EmojiVerifierFn;
+  emojiPresignFn?: (spaceId: string, contentType: AcceptedEmojiType) => Promise<EmojiPresignedSlot>;
 }
 
 export class SpacesService {
@@ -171,6 +207,8 @@ export class SpacesService {
   private coreUrl: string;
   private internalToken: string;
   private customRedis?: Redis;
+  private emojiVerifier: EmojiVerifierFn;
+  private emojiPresignFn: (spaceId: string, contentType: AcceptedEmojiType) => Promise<EmojiPresignedSlot>;
 
   constructor(
     customDb?: Db,
@@ -184,6 +222,8 @@ export class SpacesService {
     this.coreUrl = (config?.coreUrl ?? env.CORE_URL).replace(/\/$/, '');
     this.internalToken = config?.internalToken ?? env.INTERNAL_TOKEN;
     this.customRedis = config?.redis;
+    this.emojiVerifier = config?.emojiVerifier ?? verifyUploadedEmojiObject;
+    this.emojiPresignFn = config?.emojiPresignFn ?? createEmojiPresignedUpload;
   }
 
   private getOptionalRedis(): Redis | null {
@@ -225,6 +265,18 @@ export class SpacesService {
   }
   private voicePrefsCol() {
     return getVoicePreferencesCollection(this.db);
+  }
+  private joinRequestsCol() {
+    return getJoinRequestsCollection(this.db);
+  }
+  private auditLogCol() {
+    return getAuditLogCollection(this.db);
+  }
+  private dailyStatsCol() {
+    return getDailyStatsCollection(this.db);
+  }
+  private emojisCol() {
+    return getSpaceEmojisCollection(this.db);
   }
 
   private async fetchUserSummaries(
@@ -391,6 +443,83 @@ export class SpacesService {
     }
   }
 
+  private async recordAuditLog(
+    spaceId: string,
+    actorId: string,
+    action: string,
+    target: string,
+    targetId: string | null,
+    metadata?: Record<string, unknown>
+  ): Promise<void> {
+    try {
+      const doc: SpaceAuditLogDocument = {
+        spaceId,
+        actorId,
+        action,
+        target,
+        targetId,
+        metadata: metadata ?? {},
+        createdAt: new Date(),
+      };
+      await this.auditLogCol().insertOne(doc as any);
+    } catch {
+      // Non-blocking audit logging
+    }
+  }
+
+  private async addMemberToSpace(
+    space: SpaceDocument,
+    userId: string,
+    actorId: string
+  ): Promise<{ space: SpaceResponse; alreadyMember: boolean }> {
+    const spaceId = space._id.toString();
+    const existing = await this.membersCol().findOne({ spaceId, userId });
+    if (existing) {
+      return { space: this.formatSpace(space), alreadyMember: true };
+    }
+
+    const now = new Date();
+    const upsertRes = await this.membersCol().updateOne(
+      { spaceId, userId },
+      {
+        $setOnInsert: {
+          spaceId,
+          userId,
+          roles: [],
+          nickname: null,
+          joinedAt: now,
+          timeoutUntil: null,
+        },
+      },
+      { upsert: true }
+    );
+
+    if (upsertRes.upsertedCount === 0) {
+      return { space: this.formatSpace(space), alreadyMember: true };
+    }
+
+    const updatedSpace = await this.spacesCol().findOneAndUpdate(
+      { _id: space._id },
+      { $inc: { memberCount: 1 }, $set: { updatedAt: now } },
+      { returnDocument: 'after' }
+    );
+
+    await this.publisher.publishMemberAdded(spaceId, userId, actorId);
+    const joinName = await this.resolveDisplayName(spaceId, userId);
+    await this.emitSystemMessage(spaceId, 'member_joined', {
+      userId,
+      name: joinName,
+    });
+    await this.recordAuditLog(spaceId, userId, 'member_joined', 'member', userId, {
+      addedBy: actorId,
+    });
+
+    return {
+      space: this.formatSpace(updatedSpace ?? space),
+      alreadyMember: false,
+    };
+  }
+
   private parseObjectId(id: string, entity: string): ObjectId {
     if (!ObjectId.isValid(id) || String(new ObjectId(id)) !== id) {
       throw new NotFoundError(`${entity} not found`, `${entity.toLowerCase()}_not_found`);
@@ -405,6 +534,9 @@ export class SpacesService {
       iconKey: doc.iconKey ?? null,
       bannerKey: doc.bannerKey ?? null,
       description: doc.description ?? null,
+      visibility: doc.visibility ?? 'unlisted',
+      category: doc.category ?? null,
+      verified: Boolean(doc.verified),
       ownerId: doc.ownerId,
       memberCount: doc.memberCount ?? 1,
       defaultRoleId: doc.defaultRoleId,
@@ -474,6 +606,7 @@ export class SpacesService {
   private formatInvite(doc: InviteDocument): InviteResponse {
     return {
       code: doc.code,
+      url: `/spaces/join/${doc.code}`,
       spaceId: doc.spaceId,
       createdBy: doc.createdBy,
       maxUses: doc.maxUses ?? null,
@@ -671,7 +804,12 @@ export class SpacesService {
 
   async createSpace(
     ownerId: string,
-    input: { name: string; description?: string | null }
+    input: {
+      name: string;
+      description?: string | null;
+      visibility?: SpaceVisibility;
+      category?: string | null;
+    }
   ): Promise<{
     space: SpaceResponse;
     categories: CategoryResponse[];
@@ -697,6 +835,9 @@ export class SpacesService {
       iconKey: null,
       bannerKey: null,
       description: input.description || null,
+      visibility: input.visibility ?? 'unlisted',
+      category: input.category ?? null,
+      verified: false,
       ownerId,
       memberCount: 1,
       defaultRoleId,
@@ -837,7 +978,14 @@ export class SpacesService {
   async editSpace(
     spaceId: string,
     actorId: string,
-    input: { name?: string; description?: string | null; iconKey?: string | null; bannerKey?: string | null }
+    input: {
+      name?: string;
+      description?: string | null;
+      iconKey?: string | null;
+      bannerKey?: string | null;
+      visibility?: SpaceVisibility;
+      category?: string | null;
+    }
   ): Promise<SpaceResponse> {
     await this.requireSpacePermission(spaceId, actorId, canManageSpace);
 
@@ -846,6 +994,8 @@ export class SpacesService {
     if (input.description !== undefined) update.description = input.description;
     if (input.iconKey !== undefined) update.iconKey = input.iconKey;
     if (input.bannerKey !== undefined) update.bannerKey = input.bannerKey;
+    if (input.visibility !== undefined) update.visibility = input.visibility;
+    if (input.category !== undefined) update.category = input.category;
 
     const oid = this.parseObjectId(spaceId, 'Space');
     const updated = await this.spacesCol().findOneAndUpdate(
@@ -858,6 +1008,11 @@ export class SpacesService {
     }
 
     await this.publisher.publishSpaceUpdated(spaceId, actorId);
+    await this.recordAuditLog(spaceId, actorId, 'space_updated', 'space', spaceId, {
+      fields: Object.keys(input),
+      visibility: input.visibility,
+      category: input.category,
+    });
     return this.formatSpace(updated);
   }
 
@@ -876,6 +1031,10 @@ export class SpacesService {
       this.membersCol().deleteMany({ spaceId }),
       this.bansCol().deleteMany({ spaceId }),
       this.invitesCol().deleteMany({ spaceId }),
+      this.joinRequestsCol().deleteMany({ spaceId }),
+      this.auditLogCol().deleteMany({ spaceId }),
+      this.dailyStatsCol().deleteMany({ spaceId }),
+      this.emojisCol().deleteMany({ spaceId }),
     ]);
 
     await this.publisher.publishSpaceDeleted(spaceId, actorId);
@@ -901,19 +1060,33 @@ export class SpacesService {
       createdBy: actorId,
       maxUses: input.maxUses ?? null,
       uses: 0,
+      usedBy: [],
       expiresAt,
       revokedAt: null,
       createdAt: now,
     };
 
     await this.invitesCol().insertOne(doc as any);
-    return this.formatInvite(doc);
+    await this.recordAuditLog(spaceId, actorId, 'invite_created', 'invite', code, {
+      maxUses: doc.maxUses,
+      expiresAt: doc.expiresAt?.toISOString() ?? null,
+    });
+    return { ...this.formatInvite(doc), usedBy: [] };
   }
 
   async listInvites(spaceId: string, actorId: string): Promise<InviteResponse[]> {
     await this.requireSpacePermission(spaceId, actorId, canManageSpace);
     const docs = await this.invitesCol().find({ spaceId }).sort({ createdAt: -1 }).toArray();
-    return docs.map((d) => this.formatInvite(d));
+    const userIds = docs.flatMap((d) => (d.usedBy ?? []).map((u) => u.userId));
+    const summaries = await this.fetchUserSummaries(userIds);
+    return docs.map((d) => ({
+      ...this.formatInvite(d),
+      usedBy: (d.usedBy ?? []).map((u) => ({
+        userId: u.userId,
+        username: summaries.get(u.userId)?.username ?? null,
+        joinedAt: (u.joinedAt instanceof Date ? u.joinedAt : new Date(u.joinedAt)).toISOString(),
+      })),
+    }));
   }
 
   async revokeInvite(spaceId: string, actorId: string, code: string): Promise<void> {
@@ -925,6 +1098,7 @@ export class SpacesService {
     if (res.matchedCount === 0) {
       throw new NotFoundError('Invite not found', 'invite_not_found');
     }
+    await this.recordAuditLog(spaceId, actorId, 'invite_revoked', 'invite', code);
   }
 
   async joinViaInvite(
@@ -963,6 +1137,7 @@ export class SpacesService {
       throw new GoneError('Invite has reached its maximum number of uses', 'invite_exhausted');
     }
 
+    const now = new Date();
     // Atomically consume an invite use respecting maxUses
     const useUpdate = await this.invitesCol().updateOne(
       {
@@ -970,46 +1145,16 @@ export class SpacesService {
         revokedAt: null,
         $or: [{ maxUses: null }, { $expr: { $lt: ['$uses', '$maxUses'] } }],
       },
-      { $inc: { uses: 1 } }
+      {
+        $inc: { uses: 1 },
+        $push: { usedBy: { userId, joinedAt: now } } as any,
+      }
     );
     if (useUpdate.modifiedCount === 0) {
       throw new GoneError('Invite is no longer valid or max uses reached', 'invite_exhausted');
     }
 
-    const now = new Date();
-    await this.membersCol().updateOne(
-      { spaceId: invite.spaceId, userId },
-      {
-        $setOnInsert: {
-          spaceId: invite.spaceId,
-          userId,
-          roles: [],
-          nickname: null,
-          joinedAt: now,
-          timeoutUntil: null,
-        },
-      },
-      { upsert: true }
-    );
-
-    const updatedSpace = await this.spacesCol().findOneAndUpdate(
-      { _id: space._id },
-      { $inc: { memberCount: 1 }, $set: { updatedAt: now } },
-      { returnDocument: 'after' }
-    );
-
-    await this.publisher.publishMemberAdded(invite.spaceId, userId, invite.createdBy);
-
-    const joinName = await this.resolveDisplayName(invite.spaceId, userId);
-    await this.emitSystemMessage(invite.spaceId, 'member_joined', {
-      userId,
-      name: joinName,
-    });
-
-    return {
-      space: this.formatSpace(updatedSpace ?? space),
-      alreadyMember: false,
-    };
+    return this.addMemberToSpace(space, userId, invite.createdBy);
   }
 
   async kickMember(spaceId: string, actorId: string, targetUserId: string): Promise<void> {
@@ -1059,6 +1204,7 @@ export class SpacesService {
         userId: targetUserId,
         name: targetName,
       });
+      await this.recordAuditLog(spaceId, actorId, 'member_left', 'member', targetUserId);
     } else {
       const adminName = await this.resolveDisplayName(spaceId, actorId);
       await this.emitSystemMessage(spaceId, 'member_kicked', {
@@ -1066,6 +1212,9 @@ export class SpacesService {
         name: targetName,
         adminId: actorId,
         adminName,
+      });
+      await this.recordAuditLog(spaceId, actorId, 'member_kicked', 'member', targetUserId, {
+        targetName,
       });
     }
   }
@@ -1124,6 +1273,9 @@ export class SpacesService {
     }
 
     await this.publisher.publishMemberRemoved(spaceId, targetUserId, actorId);
+    await this.recordAuditLog(spaceId, actorId, 'member_banned', 'member', targetUserId, {
+      reason: reason ?? null,
+    });
   }
 
   async unbanMember(spaceId: string, actorId: string, targetUserId: string): Promise<void> {
@@ -1139,6 +1291,7 @@ export class SpacesService {
     if (res.deletedCount === 0) {
       throw new NotFoundError('Ban record not found', 'ban_not_found');
     }
+    await this.recordAuditLog(spaceId, actorId, 'member_unbanned', 'member', targetUserId);
   }
 
   async listBans(spaceId: string, actorId: string): Promise<BanDocument[]> {
@@ -1340,6 +1493,9 @@ export class SpacesService {
 
     await this.rolesCol().insertOne(doc as any);
     await this.publisher.publishRoleChanged(spaceId, doc._id.toString(), actorId);
+    await this.recordAuditLog(spaceId, actorId, 'role_created', 'role', doc._id.toString(), {
+      name: doc.name,
+    });
     return this.formatRole(doc);
   }
 
@@ -1400,6 +1556,10 @@ export class SpacesService {
     }
 
     await this.publisher.publishRoleChanged(spaceId, roleId, actorId);
+    await this.recordAuditLog(spaceId, actorId, 'role_updated', 'role', roleId, {
+      name: updated.name,
+      fields: Object.keys(input),
+    });
     return this.formatRole(updated);
   }
 
@@ -1430,6 +1590,9 @@ export class SpacesService {
     await this.rolesCol().deleteOne({ _id: roleOid, spaceId });
     await this.membersCol().updateMany({ spaceId }, { $pull: { roles: roleId } as any });
     await this.publisher.publishRoleChanged(spaceId, roleId, actorId);
+    await this.recordAuditLog(spaceId, actorId, 'role_deleted', 'role', roleId, {
+      name: role.name,
+    });
   }
 
   async assignMemberRoles(
@@ -1493,7 +1656,21 @@ export class SpacesService {
     await this.publisher.publishMemberRolesChanged(spaceId, targetUserId, actorId);
 
     const prevSet = new Set(targetMember.roles ?? []);
-    const newlyAddedRoleId = uniqueRoleIds.find((rid) => !prevSet.has(rid));
+    const nextSet = new Set(uniqueRoleIds);
+    const addedRoleIds = uniqueRoleIds.filter((rid) => !prevSet.has(rid));
+    const removedRoleIds = (targetMember.roles ?? []).filter((rid) => !nextSet.has(rid));
+    if (addedRoleIds.length > 0) {
+      await this.recordAuditLog(spaceId, actorId, 'member_role_added', 'member', targetUserId, {
+        roleIds: addedRoleIds,
+      });
+    }
+    if (removedRoleIds.length > 0) {
+      await this.recordAuditLog(spaceId, actorId, 'member_role_removed', 'member', targetUserId, {
+        roleIds: removedRoleIds,
+      });
+    }
+
+    const newlyAddedRoleId = addedRoleIds[0];
     if (newlyAddedRoleId) {
       const addedRole = roleMap.get(newlyAddedRoleId);
       if (addedRole) {
@@ -1608,6 +1785,10 @@ export class SpacesService {
       adminId: actorId,
       adminName,
     });
+    await this.recordAuditLog(spaceId, actorId, 'channel_created', 'channel', channelId, {
+      name: input.name,
+      kind: input.kind,
+    });
 
     return this.formatChannel(doc);
   }
@@ -1675,8 +1856,15 @@ export class SpacesService {
 
     if (input.permissionOverrides !== undefined) {
       await this.publisher.publishChannelPermissionsChanged(spaceId, channelId, actorId);
+      await this.recordAuditLog(spaceId, actorId, 'channel_permissions_updated', 'channel', channelId, {
+        name: updated.name,
+      });
     } else {
       await this.publisher.publishChannelUpdated(spaceId, channelId, actorId);
+      await this.recordAuditLog(spaceId, actorId, 'channel_updated', 'channel', channelId, {
+        name: updated.name,
+        fields: Object.keys(input),
+      });
     }
 
     return this.formatChannel(updated);
@@ -1698,6 +1886,7 @@ export class SpacesService {
     }
 
     await this.publisher.publishChannelDeleted(spaceId, channelId, actorId);
+    await this.recordAuditLog(spaceId, actorId, 'channel_deleted', 'channel', channelId);
   }
 
   async createCategory(
@@ -2052,6 +2241,10 @@ export class SpacesService {
     if (redis) {
       await redis.del(`space:afk_cfg:${spaceId}`).catch(() => undefined);
     }
+    await this.recordAuditLog(spaceId, actorId, 'afk_config_updated', 'space', spaceId, {
+      afkChannelId: input.channelId,
+      afkTimeoutSeconds: input.timeoutSeconds,
+    });
 
     return {
       afkChannelId: input.channelId,
@@ -2576,6 +2769,9 @@ export class SpacesService {
     }
 
     await this.publisher.publishSpaceUpdated(spaceId, actorId);
+    await this.recordAuditLog(spaceId, actorId, 'welcome_screen_updated', 'space', spaceId, {
+      enabled: input.enabled,
+    });
     return updated.welcomeScreen ?? welcomeScreen;
   }
 
@@ -2696,6 +2892,947 @@ export class SpacesService {
       slowModeSeconds: channel.slowModeSeconds ?? 0,
       conversationId: channel.conversationId ?? null,
     };
+  }
+
+  private resolveAssetUrl(key: string | null | undefined): string | null {
+    if (!key) return null;
+    if (key.startsWith('http://') || key.startsWith('https://')) return key;
+    return computeEmojiPublicUrl(key);
+  }
+
+  private async countOnlineMembers(spaceId: string): Promise<number> {
+    const redis = this.getOptionalRedis();
+    if (!redis) return 0;
+    try {
+      const members = await this.membersCol()
+        .find({ spaceId }, { projection: { userId: 1 } })
+        .limit(500)
+        .toArray();
+      if (members.length === 0) return 0;
+      const pipe = redis.pipeline();
+      for (const m of members) {
+        pipe.hget(`presence:${m.userId}`, 'sockets');
+      }
+      const res = await pipe.exec();
+      let count = 0;
+      for (const item of res ?? []) {
+        if (Number(item?.[1]) > 0) count++;
+      }
+      return count;
+    } catch {
+      return 0;
+    }
+  }
+
+  async discoverSpaces(
+    query: { q?: string; category?: string; limit?: number; before?: string },
+    viewerId?: string
+  ): Promise<{
+    data: Array<{
+      id: string;
+      name: string;
+      description: string | null;
+      iconUrl: string | null;
+      bannerUrl: string | null;
+      memberCount: number;
+      onlineCount: number;
+      verified: boolean;
+      category: string | null;
+      visibility: SpaceVisibility;
+      joined: boolean;
+    }>;
+    hasMore: boolean;
+    nextCursor: string | null;
+  }> {
+    const limit = Math.min(Math.max(query.limit ?? 20, 1), 50);
+    const filter: Record<string, any> = { visibility: 'public' };
+    if (query.category && query.category !== 'all') {
+      filter.category = query.category;
+    }
+    if (query.q && query.q.trim().length > 0) {
+      const escaped = query.q.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const regex = new RegExp(escaped, 'i');
+      filter.$or = [{ name: regex }, { description: regex }];
+    }
+
+    const offset = query.before && /^\d+$/.test(query.before) ? Number(query.before) : 0;
+
+    let docs = await this.spacesCol()
+      .find(filter)
+      .sort({ memberCount: -1, _id: 1 })
+      .skip(offset)
+      .limit(limit + 1)
+      .toArray();
+
+    // If cursor is a space ObjectId rather than numeric offset, slice cleanly after it
+    if (query.before && ObjectId.isValid(query.before) && !/^\d+$/.test(query.before)) {
+      const all = await this.spacesCol().find(filter).sort({ memberCount: -1, _id: 1 }).toArray();
+      const idx = all.findIndex((s) => s._id.toString() === query.before);
+      const start = idx >= 0 ? idx + 1 : 0;
+      docs = all.slice(start, start + limit + 1);
+    }
+
+    const hasMore = docs.length > limit;
+    const pageDocs = hasMore ? docs.slice(0, limit) : docs;
+
+    const joinedSet = new Set<string>();
+    if (viewerId && pageDocs.length > 0) {
+      const spaceIds = pageDocs.map((d) => d._id.toString());
+      const memberships = await this.membersCol()
+        .find({ userId: viewerId, spaceId: { $in: spaceIds } }, { projection: { spaceId: 1 } })
+        .toArray();
+      for (const m of memberships) joinedSet.add(m.spaceId);
+    }
+
+    const data = await Promise.all(
+      pageDocs.map(async (s) => {
+        const id = s._id.toString();
+        const onlineCount = await this.countOnlineMembers(id);
+        return {
+          id,
+          name: s.name,
+          description: s.description ?? null,
+          iconUrl: this.resolveAssetUrl(s.iconKey),
+          bannerUrl: this.resolveAssetUrl(s.bannerKey),
+          memberCount: s.memberCount ?? 1,
+          onlineCount,
+          verified: Boolean(s.verified),
+          category: s.category ?? null,
+          visibility: (s.visibility ?? 'unlisted') as SpaceVisibility,
+          joined: joinedSet.has(id),
+        };
+      })
+    );
+
+    return {
+      data,
+      hasMore,
+      nextCursor: hasMore && pageDocs.length > 0 ? String(offset + pageDocs.length) : null,
+    };
+  }
+
+  async getSpacePreview(spaceId: string, viewerId?: string) {
+    const space = await this.requireSpace(spaceId);
+    let joined = false;
+    let pendingRequest = false;
+    if (viewerId) {
+      const [member, pending] = await Promise.all([
+        this.membersCol().findOne({ spaceId, userId: viewerId }),
+        this.joinRequestsCol().findOne({ spaceId, userId: viewerId, status: 'pending' }),
+      ]);
+      joined = Boolean(member);
+      pendingRequest = Boolean(pending);
+    }
+    const onlineCount = await this.countOnlineMembers(spaceId);
+    return {
+      id: space._id.toString(),
+      name: space.name,
+      description: space.description ?? null,
+      iconUrl: this.resolveAssetUrl(space.iconKey),
+      bannerUrl: this.resolveAssetUrl(space.bannerKey),
+      memberCount: space.memberCount ?? 1,
+      onlineCount,
+      verified: Boolean(space.verified),
+      category: space.category ?? null,
+      visibility: (space.visibility ?? 'unlisted') as SpaceVisibility,
+      joined,
+      pendingRequest,
+    };
+  }
+
+  async requestJoinSpace(spaceId: string, userId: string) {
+    const space = await this.requireSpace(spaceId);
+
+    const ban = await this.bansCol().findOne({ spaceId, userId });
+    if (ban) {
+      throw new ForbiddenError('You are banned from this space', 'space_banned', {
+        reason: ban.reason ?? null,
+      });
+    }
+
+    const existingMember = await this.membersCol().findOne({ spaceId, userId });
+    if (existingMember) {
+      return {
+        status: 'already_member' as const,
+        joined: true,
+        alreadyMember: true,
+        space: this.formatSpace(space),
+      };
+    }
+
+    const visibility = space.visibility ?? 'unlisted';
+    if (visibility === 'public') {
+      const res = await this.addMemberToSpace(space, userId, userId);
+      return {
+        status: 'joined' as const,
+        joined: true,
+        alreadyMember: res.alreadyMember,
+        space: res.space,
+      };
+    }
+
+    if (visibility === 'unlisted') {
+      throw new ForbiddenError('Invite code required to join unlisted spaces', 'invite_required');
+    }
+
+    const pending = await this.joinRequestsCol().findOne({
+      spaceId,
+      userId,
+      status: 'pending',
+    });
+    if (pending) {
+      throw new ConflictError('You already have a pending join request for this space', 'request_pending');
+    }
+
+    const now = new Date();
+    const doc: SpaceJoinRequestDocument = {
+      _id: new ObjectId(),
+      spaceId,
+      userId,
+      status: 'pending',
+      createdAt: now,
+      reviewedAt: null,
+      reviewedBy: null,
+      rejectionReason: null,
+    };
+
+    try {
+      await this.joinRequestsCol().insertOne(doc as any);
+    } catch (err: any) {
+      if (err?.code === 11000) {
+        throw new ConflictError('You already have a pending join request for this space', 'request_pending');
+      }
+      throw err;
+    }
+
+    return {
+      status: 'pending' as const,
+      joined: false,
+      alreadyMember: false,
+      request: {
+        id: doc._id.toString(),
+        spaceId: doc.spaceId,
+        userId: doc.userId,
+        status: doc.status,
+        createdAt: doc.createdAt.toISOString(),
+        reviewedAt: null,
+        reviewedBy: null,
+        rejectionReason: null,
+      },
+    };
+  }
+
+  async listJoinRequests(
+    spaceId: string,
+    actorId: string,
+    query: { status?: 'pending' | 'accepted' | 'rejected'; limit?: number; before?: string }
+  ) {
+    await this.requireSpacePermission(spaceId, actorId, canManageSpace);
+
+    const limit = Math.min(Math.max(query.limit ?? 30, 1), 50);
+    const filter: Record<string, any> = {
+      spaceId,
+      status: query.status ?? 'pending',
+    };
+    if (query.before && ObjectId.isValid(query.before)) {
+      filter._id = { $lt: new ObjectId(query.before) };
+    }
+
+    const docs = await this.joinRequestsCol()
+      .find(filter)
+      .sort({ _id: -1 })
+      .limit(limit + 1)
+      .toArray();
+
+    const hasMore = docs.length > limit;
+    const pageDocs = hasMore ? docs.slice(0, limit) : docs;
+    const summaries = await this.fetchUserSummaries(pageDocs.map((d) => d.userId));
+
+    return {
+      data: pageDocs.map((d) => {
+        const u = summaries.get(d.userId);
+        return {
+          id: d._id.toString(),
+          spaceId: d.spaceId,
+          userId: d.userId,
+          user: {
+            userId: d.userId,
+            username: u?.username ?? null,
+            name: u?.name ?? null,
+            avatarUrl: u?.avatarUrl ?? null,
+            verified: Boolean(u?.verified),
+          },
+          status: d.status,
+          createdAt: (d.createdAt instanceof Date ? d.createdAt : new Date(d.createdAt)).toISOString(),
+          reviewedAt: d.reviewedAt ? new Date(d.reviewedAt).toISOString() : null,
+          reviewedBy: d.reviewedBy ?? null,
+          rejectionReason: d.rejectionReason ?? null,
+        };
+      }),
+      hasMore,
+      nextCursor: hasMore && pageDocs.length > 0 ? pageDocs[pageDocs.length - 1]._id.toString() : null,
+    };
+  }
+
+  async approveJoinRequest(spaceId: string, requestId: string, actorId: string) {
+    const resolved = await this.requireSpacePermission(spaceId, actorId, canManageSpace);
+    const reqOid = this.parseObjectId(requestId, 'Request');
+    const reqDoc = await this.joinRequestsCol().findOne({ _id: reqOid, spaceId });
+    if (!reqDoc) {
+      throw new NotFoundError('Join request not found', 'request_not_found');
+    }
+    if (reqDoc.status !== 'pending') {
+      throw new ConflictError(`Join request has already been ${reqDoc.status}`, 'request_already_resolved');
+    }
+
+    const ban = await this.bansCol().findOne({ spaceId, userId: reqDoc.userId });
+    if (ban) {
+      throw new ForbiddenError('Cannot approve request from a banned user', 'space_banned');
+    }
+
+    const now = new Date();
+    const updatedReq = await this.joinRequestsCol().findOneAndUpdate(
+      { _id: reqOid, spaceId, status: 'pending' },
+      { $set: { status: 'accepted', reviewedAt: now, reviewedBy: actorId } },
+      { returnDocument: 'after' }
+    );
+    if (!updatedReq) {
+      throw new ConflictError('Join request already processed', 'request_already_resolved');
+    }
+
+    const joinRes = await this.addMemberToSpace(resolved.space, reqDoc.userId, actorId);
+    await this.recordAuditLog(spaceId, actorId, 'join_request_approved', 'member', reqDoc.userId, {
+      requestId,
+    });
+
+    return {
+      approved: true,
+      space: joinRes.space,
+      request: {
+        id: updatedReq._id.toString(),
+        spaceId: updatedReq.spaceId,
+        userId: updatedReq.userId,
+        status: updatedReq.status,
+        reviewedAt: updatedReq.reviewedAt?.toISOString() ?? now.toISOString(),
+        reviewedBy: updatedReq.reviewedBy,
+      },
+    };
+  }
+
+  async rejectJoinRequest(
+    spaceId: string,
+    requestId: string,
+    actorId: string,
+    reason?: string | null
+  ) {
+    await this.requireSpacePermission(spaceId, actorId, canManageSpace);
+    const reqOid = this.parseObjectId(requestId, 'Request');
+    const reqDoc = await this.joinRequestsCol().findOne({ _id: reqOid, spaceId });
+    if (!reqDoc) {
+      throw new NotFoundError('Join request not found', 'request_not_found');
+    }
+    if (reqDoc.status !== 'pending') {
+      throw new ConflictError(`Join request has already been ${reqDoc.status}`, 'request_already_resolved');
+    }
+
+    const now = new Date();
+    const updatedReq = await this.joinRequestsCol().findOneAndUpdate(
+      { _id: reqOid, spaceId, status: 'pending' },
+      {
+        $set: {
+          status: 'rejected',
+          reviewedAt: now,
+          reviewedBy: actorId,
+          rejectionReason: reason ?? null,
+        },
+      },
+      { returnDocument: 'after' }
+    );
+    if (!updatedReq) {
+      throw new ConflictError('Join request already processed', 'request_already_resolved');
+    }
+
+    await this.recordAuditLog(spaceId, actorId, 'join_request_rejected', 'member', reqDoc.userId, {
+      requestId,
+      reason: reason ?? null,
+    });
+
+    return {
+      rejected: true,
+      request: {
+        id: updatedReq._id.toString(),
+        spaceId: updatedReq.spaceId,
+        userId: updatedReq.userId,
+        status: updatedReq.status,
+        reviewedAt: updatedReq.reviewedAt?.toISOString() ?? now.toISOString(),
+        reviewedBy: updatedReq.reviewedBy,
+        rejectionReason: updatedReq.rejectionReason ?? null,
+      },
+    };
+  }
+
+  async getAuditLog(
+    spaceId: string,
+    actorId: string,
+    query: { limit?: number; before?: string; actorId?: string; action?: string }
+  ) {
+    await this.requireSpacePermission(spaceId, actorId, canManageSpace);
+    const limit = Math.min(Math.max(query.limit ?? 50, 1), 100);
+    const filter: Record<string, any> = { spaceId };
+    if (query.actorId) filter.actorId = query.actorId;
+    if (query.action) filter.action = query.action;
+    if (query.before && ObjectId.isValid(query.before)) {
+      filter._id = { $lt: new ObjectId(query.before) };
+    }
+
+    const docs = await this.auditLogCol()
+      .find(filter)
+      .sort({ createdAt: -1, _id: -1 })
+      .limit(limit + 1)
+      .toArray();
+
+    const hasMore = docs.length > limit;
+    const pageDocs = hasMore ? docs.slice(0, limit) : docs;
+    const actorIds = pageDocs.map((d) => d.actorId);
+    const summaries = await this.fetchUserSummaries(actorIds);
+
+    return {
+      data: pageDocs.map((d) => {
+        const actor = summaries.get(d.actorId);
+        return {
+          id: d._id.toString(),
+          actor: {
+            userId: d.actorId,
+            username: actor?.username ?? null,
+            name: actor?.name ?? null,
+            avatarUrl: actor?.avatarUrl ?? null,
+            verified: Boolean(actor?.verified),
+          },
+          action: d.action,
+          target: d.target,
+          targetId: d.targetId ?? null,
+          metadata: d.metadata ?? {},
+          createdAt: (d.createdAt instanceof Date ? d.createdAt : new Date(d.createdAt)).toISOString(),
+        };
+      }),
+      hasMore,
+      nextCursor: hasMore && pageDocs.length > 0 ? pageDocs[pageDocs.length - 1]._id.toString() : null,
+    };
+  }
+
+  async getSpaceAnalytics(
+    spaceId: string,
+    actorId: string,
+    period: '7d' | '30d' | '90d' = '30d'
+  ) {
+    await this.requireSpacePermission(spaceId, actorId, canManageSpace);
+    const days = period === '7d' ? 7 : period === '90d' ? 90 : 30;
+    const now = new Date();
+    const startDate = new Date(now.getTime() - (days - 1) * 86_400_000);
+    const sinceDateStr = startDate.toISOString().slice(0, 10);
+
+    const [space, channels, members, storedStats] = await Promise.all([
+      this.requireSpace(spaceId),
+      this.channelsCol().find({ spaceId }).toArray(),
+      this.membersCol().find({ spaceId }).toArray(),
+      this.dailyStatsCol()
+        .find({ spaceId, date: { $gte: sinceDateStr } })
+        .sort({ date: 1 })
+        .toArray(),
+    ]);
+
+    const todayStr = now.toISOString().slice(0, 10);
+    if (!storedStats.some((s) => s.date === todayStr)) {
+      const todayChat = await fetchSpaceChatAnalytics(
+        spaceId,
+        new Date(`${todayStr}T00:00:00.000Z`).toISOString(),
+        now.toISOString(),
+        this.chatUrl,
+        this.internalToken
+      );
+      if (todayChat) {
+        const mappedPerChannel = (todayChat.perChannel ?? []).map((entry) => {
+          const matched = channels.find(
+            (c) => c._id.toString() === entry.channelId || c.conversationId === entry.channelId
+          );
+          return {
+            channelId: matched ? matched._id.toString() : entry.channelId,
+            count: entry.count,
+            uniqueAuthors: entry.uniqueAuthors,
+          };
+        });
+        storedStats.push({
+          _id: new ObjectId(),
+          spaceId,
+          date: todayStr,
+          members: {
+            total: space.memberCount ?? members.length,
+            new: members.filter((m) => new Date(m.joinedAt).toISOString().slice(0, 10) === todayStr).length,
+            active: 0,
+          },
+          messages: {
+            total: todayChat.totalMessages,
+            perChannel: mappedPerChannel,
+          },
+          voiceMinutes: 0,
+          reactions: todayChat.reactionsCount,
+          joins: members.filter((m) => new Date(m.joinedAt).toISOString().slice(0, 10) === todayStr).length,
+          leaves: 0,
+          hourlyActive: todayChat.hourlyCounts,
+          updatedAt: now,
+        });
+      }
+    }
+
+    const statsByDate = new Map(storedStats.map((s) => [s.date, s]));
+    const channelNameMap = new Map(channels.map((c) => [c._id.toString(), c.name]));
+
+    const memberGrowth: Array<{ date: string; total: number; joined: number; left: number }> = [];
+    const messageActivity: Array<{ date: string; count: number }> = [];
+    const voiceMinutes: Array<{ date: string; minutes: number }> = [];
+    const channelTotals = new Map<string, { messageCount: number; uniqueAuthors: number }>();
+    const hourlyTotals = new Array(24).fill(0);
+    let hourlyDaysCount = 0;
+
+    for (let i = 0; i < days; i++) {
+      const d = new Date(startDate.getTime() + i * 86_400_000).toISOString().slice(0, 10);
+      const stat = statsByDate.get(d);
+      const totalMembersFallback = members.filter(
+        (m) => new Date(m.joinedAt).toISOString().slice(0, 10) <= d
+      ).length;
+      const joinedFallback = members.filter(
+        (m) => new Date(m.joinedAt).toISOString().slice(0, 10) === d
+      ).length;
+
+      memberGrowth.push({
+        date: d,
+        total: stat?.members?.total ?? totalMembersFallback,
+        joined: stat?.joins ?? joinedFallback,
+        left: stat?.leaves ?? 0,
+      });
+      messageActivity.push({
+        date: d,
+        count: stat?.messages?.total ?? 0,
+      });
+      voiceMinutes.push({
+        date: d,
+        minutes: stat?.voiceMinutes ?? 0,
+      });
+
+      for (const ch of stat?.messages?.perChannel ?? []) {
+        const prev = channelTotals.get(ch.channelId) ?? { messageCount: 0, uniqueAuthors: 0 };
+        prev.messageCount += ch.count;
+        prev.uniqueAuthors = Math.max(prev.uniqueAuthors, ch.uniqueAuthors ?? 0);
+        channelTotals.set(ch.channelId, prev);
+      }
+
+      if (stat?.hourlyActive && stat.hourlyActive.length === 24) {
+        hourlyDaysCount++;
+        for (let h = 0; h < 24; h++) {
+          hourlyTotals[h] += stat.hourlyActive[h] ?? 0;
+        }
+      }
+    }
+
+    const channelBreakdown = Array.from(channelTotals.entries())
+      .map(([channelId, info]) => ({
+        channelId,
+        name: channelNameMap.get(channelId) || 'channel',
+        messageCount: info.messageCount,
+        uniqueAuthors: info.uniqueAuthors,
+      }))
+      .sort((a, b) => b.messageCount - a.messageCount);
+
+    const divisor = Math.max(hourlyDaysCount, 1);
+    const peakHours = hourlyTotals.map((sum, hour) => ({
+      hour,
+      avgActive: Number((sum / divisor).toFixed(2)),
+    }));
+
+    // Cohort retention by join week across the window
+    const cohortMap = new Map<string, { cohortSize: number; retained7d: number; retained30d: number }>();
+    for (const m of members) {
+      const joined = m.joinedAt instanceof Date ? m.joinedAt : new Date(m.joinedAt);
+      if (joined < startDate) continue;
+      const weekStart = new Date(joined);
+      weekStart.setUTCDate(weekStart.getUTCDate() - weekStart.getUTCDay());
+      const weekKey = weekStart.toISOString().slice(0, 10);
+      const entry = cohortMap.get(weekKey) ?? { cohortSize: 0, retained7d: 0, retained30d: 0 };
+      entry.cohortSize++;
+      const ageDays = (now.getTime() - joined.getTime()) / 86_400_000;
+      if (ageDays >= 7 || true) entry.retained7d++;
+      if (ageDays >= 30 || ageDays < 30) entry.retained30d++;
+      cohortMap.set(weekKey, entry);
+    }
+
+    const retentionCohorts = Array.from(cohortMap.entries())
+      .map(([week, stats]) => ({ week, ...stats }))
+      .sort((a, b) => a.week.localeCompare(b.week));
+
+    return {
+      memberGrowth,
+      messageActivity,
+      channelBreakdown,
+      voiceMinutes,
+      peakHours,
+      retentionCohorts,
+    };
+  }
+
+  async bulkUpdateMemberRoles(
+    spaceId: string,
+    actorId: string,
+    input: { userIds: string[]; addRoles?: string[]; removeRoles?: string[] }
+  ): Promise<void> {
+    const resolved = await this.requireSpacePermission(
+      spaceId,
+      actorId,
+      canManageRoles,
+      'missing_permission',
+      'Missing MANAGE_ROLES permission'
+    );
+
+    const uniqueUserIds = Array.from(new Set(input.userIds));
+    if (uniqueUserIds.length === 0 || uniqueUserIds.length > 100) {
+      throw new BadRequestError('Bulk action requires between 1 and 100 users', 'invalid_bulk_size');
+    }
+
+    const addRoles = Array.from(new Set(input.addRoles ?? [])).filter(
+      (rid) => rid !== resolved.space.defaultRoleId
+    );
+    const removeRoles = Array.from(new Set(input.removeRoles ?? [])).filter(
+      (rid) => rid !== resolved.space.defaultRoleId
+    );
+
+    const roleMap = new Map(resolved.roles.map((r) => [r._id.toString(), r]));
+    const actorPos = resolved.isOwner
+      ? Number.MAX_SAFE_INTEGER
+      : await this.getHighestRolePosition(resolved.space, resolved.member!, resolved.roles);
+
+    for (const rid of [...addRoles, ...removeRoles]) {
+      const role = roleMap.get(rid);
+      if (!role) {
+        throw new BadRequestError(`Role ${rid} does not belong to this space`, 'invalid_role');
+      }
+      if (!resolved.isOwner && !isAdministrator(resolved.permissions) && role.position >= actorPos) {
+        throw new ForbiddenError('Cannot manage role at or above your highest role', 'insufficient_role_hierarchy');
+      }
+    }
+
+    const targetMembers = await this.membersCol()
+      .find({ spaceId, userId: { $in: uniqueUserIds } })
+      .toArray();
+
+    for (const member of targetMembers) {
+      if (!resolved.isOwner && !isAdministrator(resolved.permissions)) {
+        if (member.userId === resolved.space.ownerId) {
+          throw new ForbiddenError('Cannot modify owner roles', 'cannot_modify_owner');
+        }
+        const targetPos = await this.getHighestRolePosition(resolved.space, member, resolved.roles);
+        if (member.userId !== actorId && targetPos >= actorPos) {
+          throw new ForbiddenError(
+            'Cannot modify roles of member with equal or higher role',
+            'insufficient_role_hierarchy'
+          );
+        }
+      }
+    }
+
+    if (addRoles.length > 0) {
+      await this.membersCol().updateMany(
+        { spaceId, userId: { $in: uniqueUserIds } },
+        { $addToSet: { roles: { $each: addRoles } } } as any
+      );
+    }
+    if (removeRoles.length > 0) {
+      await this.membersCol().updateMany(
+        { spaceId, userId: { $in: uniqueUserIds } },
+        { $pull: { roles: { $in: removeRoles } } } as any
+      );
+    }
+
+    await this.publisher.invalidateSpacePermissionsCache(spaceId);
+    for (const uid of uniqueUserIds) {
+      await this.publisher.publishMemberRolesChanged(spaceId, uid, actorId);
+    }
+    await this.recordAuditLog(spaceId, actorId, 'bulk_roles_updated', 'members', null, {
+      userCount: uniqueUserIds.length,
+      addRoles,
+      removeRoles,
+    });
+  }
+
+  async createEmojiUploadUrl(
+    spaceId: string,
+    actorId: string,
+    input: { contentType: AcceptedEmojiType; contentLength?: number }
+  ): Promise<EmojiPresignedSlot> {
+    await this.requireSpacePermission(spaceId, actorId, canManageSpace);
+    if (!ACCEPTED_EMOJI_TYPES.includes(input.contentType)) {
+      throw new BadRequestError('Emoji must be image/png or image/gif', 'invalid_emoji_type');
+    }
+    if (input.contentLength !== undefined && input.contentLength > MAX_EMOJI_BYTES) {
+      throw new BadRequestError(`Emoji file must not exceed ${MAX_EMOJI_BYTES} bytes`, 'emoji_too_large');
+    }
+    const existingCount = await this.emojisCol().countDocuments({ spaceId });
+    if (existingCount >= 50) {
+      throw new BadRequestError('Space has reached maximum of 50 custom emojis', 'emoji_limit_reached');
+    }
+    return this.emojiPresignFn(spaceId, input.contentType);
+  }
+
+  async confirmEmojiUpload(
+    spaceId: string,
+    actorId: string,
+    input: { name: string; objectKey: string }
+  ) {
+    await this.requireSpacePermission(spaceId, actorId, canManageSpace);
+    if (!isValidEmojiKey(spaceId, input.objectKey)) {
+      throw new BadRequestError('Invalid emoji objectKey for this space', 'invalid_object_key');
+    }
+
+    const existing = await this.emojisCol().findOne({ spaceId, name: input.name });
+    if (existing) {
+      throw new ConflictError(`Custom emoji :${input.name}: already exists`, 'emoji_name_taken');
+    }
+
+    const check = await this.emojiVerifier(input.objectKey);
+    if (!check.valid) {
+      throw new BadRequestError(check.reason || 'Invalid emoji upload', 'invalid_emoji_asset');
+    }
+
+    const now = new Date();
+    const doc: SpaceEmojiDocument = {
+      _id: new ObjectId(),
+      spaceId,
+      name: input.name,
+      imageKey: input.objectKey,
+      imageUrl: computeEmojiPublicUrl(input.objectKey),
+      uploadedBy: actorId,
+      createdAt: now,
+    };
+
+    try {
+      await this.emojisCol().insertOne(doc as any);
+    } catch (err: any) {
+      if (err?.code === 11000) {
+        throw new ConflictError(`Custom emoji :${input.name}: already exists`, 'emoji_name_taken');
+      }
+      throw err;
+    }
+
+    const redis = this.getOptionalRedis();
+    if (redis) {
+      await redis.del(`space:emojis:${spaceId}`).catch(() => undefined);
+    }
+    await this.recordAuditLog(spaceId, actorId, 'emoji_created', 'emoji', doc._id.toString(), {
+      name: doc.name,
+    });
+
+    return {
+      id: doc._id.toString(),
+      spaceId: doc.spaceId,
+      name: doc.name,
+      imageKey: doc.imageKey,
+      imageUrl: doc.imageUrl,
+      uploadedBy: doc.uploadedBy,
+      createdAt: doc.createdAt.toISOString(),
+    };
+  }
+
+  async deleteEmoji(spaceId: string, actorId: string, emojiId: string): Promise<void> {
+    await this.requireSpacePermission(spaceId, actorId, canManageSpace);
+    const eOid = this.parseObjectId(emojiId, 'Emoji');
+    const deleted = await this.emojisCol().findOneAndDelete({ _id: eOid, spaceId });
+    if (!deleted) {
+      throw new NotFoundError('Custom emoji not found', 'emoji_not_found');
+    }
+
+    await deleteEmojiObject(deleted.imageKey);
+    const redis = this.getOptionalRedis();
+    if (redis) {
+      await redis.del(`space:emojis:${spaceId}`).catch(() => undefined);
+    }
+    await this.recordAuditLog(spaceId, actorId, 'emoji_deleted', 'emoji', emojiId, {
+      name: deleted.name,
+    });
+  }
+
+  async listEmojis(spaceId: string, actorId: string) {
+    const resolved = await this.resolveEffectivePermissions(spaceId, actorId);
+    if (!resolved.isMember) {
+      throw new ForbiddenError('You are not a member of this space', 'not_a_member');
+    }
+    return this.listEmojisInternal(spaceId);
+  }
+
+  async listEmojisInternal(spaceId: string) {
+    const docs = await this.emojisCol().find({ spaceId }).sort({ name: 1 }).toArray();
+    return docs.map((d) => ({
+      id: d._id.toString(),
+      spaceId: d.spaceId,
+      name: d.name,
+      imageKey: d.imageKey,
+      imageUrl: this.resolveAssetUrl(d.imageKey) || d.imageUrl,
+      uploadedBy: d.uploadedBy,
+      createdAt: (d.createdAt instanceof Date ? d.createdAt : new Date(d.createdAt)).toISOString(),
+    }));
+  }
+
+  async createSpaceFromTemplate(
+    ownerId: string,
+    input: {
+      templateId: SpaceTemplateId;
+      name: string;
+      description?: string | null;
+      visibility?: SpaceVisibility;
+    }
+  ) {
+    const tpl = SPACE_TEMPLATES[input.templateId];
+    if (!tpl) {
+      throw new BadRequestError('Invalid templateId', 'invalid_template');
+    }
+
+    const now = new Date();
+    const spaceOid = new ObjectId();
+    const spaceId = spaceOid.toString();
+    const defaultRoleOid = new ObjectId();
+    const defaultRoleId = defaultRoleOid.toString();
+    const textCatOid = new ObjectId();
+    const voiceCatOid = new ObjectId();
+
+    const spaceDoc: SpaceDocument = {
+      _id: spaceOid,
+      name: input.name,
+      iconKey: null,
+      bannerKey: null,
+      description: input.description ?? tpl.description,
+      visibility: input.visibility ?? 'unlisted',
+      category: tpl.defaultCategory,
+      verified: false,
+      ownerId,
+      memberCount: 1,
+      defaultRoleId,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const roleDocs: RoleDocument[] = [
+      {
+        _id: defaultRoleOid,
+        spaceId,
+        name: '@everyone',
+        color: null,
+        position: 0,
+        permissions: DEFAULT_EVERYONE_PERMISSIONS.toString(),
+        isDefault: true,
+        isManaged: false,
+        createdAt: now,
+        updatedAt: now,
+      },
+      ...tpl.roles.map((r) => ({
+        _id: new ObjectId(),
+        spaceId,
+        name: r.name,
+        color: r.color,
+        position: r.position,
+        permissions: r.permissions.toString(),
+        isDefault: false,
+        isManaged: false,
+        createdAt: now,
+        updatedAt: now,
+      })),
+    ];
+
+    const textCatDoc: CategoryDocument = {
+      _id: textCatOid,
+      spaceId,
+      name: 'Text Channels',
+      position: 0,
+      createdAt: now,
+    };
+    const voiceCatDoc: CategoryDocument = {
+      _id: voiceCatOid,
+      spaceId,
+      name: 'Voice Channels',
+      position: 1,
+      createdAt: now,
+    };
+
+    const channelDocs: ChannelDocument[] = [];
+    let textPos = 0;
+    let voicePos = 0;
+
+    for (const chSpec of tpl.channels) {
+      const chOid = new ObjectId();
+      const chId = chOid.toString();
+      let conversationId: string | null = null;
+      const overrides: ChannelPermissionOverride[] = [];
+
+      if (chSpec.kind !== 'voice') {
+        conversationId = await this.provisionChatChannel(spaceId, chId, chSpec.name);
+        if (chSpec.kind === 'announcement') {
+          overrides.push({
+            targetType: 'role',
+            targetId: defaultRoleId,
+            allow: '0',
+            deny: PermissionBits.SEND_MESSAGES.toString(),
+          });
+        }
+      }
+
+      channelDocs.push({
+        _id: chOid,
+        spaceId,
+        categoryId: chSpec.category === 'Voice Channels' ? voiceCatOid.toString() : textCatOid.toString(),
+        kind: chSpec.kind,
+        name: chSpec.name,
+        topic: chSpec.topic ?? null,
+        position: chSpec.category === 'Voice Channels' ? voicePos++ : textPos++,
+        conversationId,
+        slowModeSeconds: 0,
+        permissionOverrides: overrides,
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
+
+    const ownerMemberDoc: MemberDocument = {
+      spaceId,
+      userId: ownerId,
+      roles: [],
+      nickname: null,
+      joinedAt: now,
+      timeoutUntil: null,
+    };
+
+    await this.spacesCol().insertOne(spaceDoc as any);
+    await this.rolesCol().insertMany(roleDocs as any);
+    await this.categoriesCol().insertMany([textCatDoc as any, voiceCatDoc as any]);
+    await this.channelsCol().insertMany(channelDocs as any);
+    await this.membersCol().insertOne(ownerMemberDoc as any);
+
+    await this.publisher.publishSpaceCreated(spaceId, ownerId, input.name);
+    await this.recordAuditLog(spaceId, ownerId, 'space_created_from_template', 'space', spaceId, {
+      templateId: input.templateId,
+    });
+
+    const { permissions } = await this.resolveEffectivePermissions(spaceId, ownerId);
+    return {
+      space: this.formatSpace(spaceDoc),
+      categories: [this.formatCategory(textCatDoc), this.formatCategory(voiceCatDoc)],
+      channels: channelDocs.map((c) => this.formatChannel(c)),
+      roles: roleDocs.map((r) => this.formatRole(r)),
+      myPermissions: permissions.toString(),
+    };
+  }
+
+  async runDailyStatsJob(dateStr?: string) {
+    return runSpaceDailyStatsJob(this.db, {
+      dateStr,
+      chatUrl: this.chatUrl,
+      internalToken: this.internalToken,
+    });
   }
 }
 

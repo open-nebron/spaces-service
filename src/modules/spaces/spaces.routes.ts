@@ -1,28 +1,39 @@
 import type { FastifyInstance, FastifyPluginAsync } from 'fastify';
-import { authenticateOrInternal, authenticateRequest } from '../../auth/hook.js';
+import { authenticateOptional, authenticateOrInternal, authenticateRequest } from '../../auth/hook.js';
 import { ForbiddenError } from '../../utils/errors.js';
 import {
   assignMemberRolesSchema,
+  auditLogQuerySchema,
   banUserSchema,
+  bulkMemberRolesSchema,
   createCategorySchema,
   createChannelSchema,
+  createFromTemplateSchema,
   createInviteSchema,
   createRoleSchema,
   createSpaceSchema,
+  discoverSpacesQuerySchema,
   editCategorySchema,
   editChannelSchema,
   editRoleSchema,
   editSpaceSchema,
+  emojiConfirmSchema,
+  emojiUploadUrlSchema,
+  joinRequestsQuerySchema,
   membersQuerySchema,
   moderateVoiceParticipantSchema,
   muteBodySchema,
+  rejectJoinRequestSchema,
   reorderSchema,
   resolveMentionsSchema,
   singleUserIdParamSchema,
+  spaceAnalyticsQuerySchema,
   spaceCategoryParamSchema,
   spaceChannelParamSchema,
   spaceChannelUserParamSchema,
+  spaceEmojiParamSchema,
   spaceIdParamSchema,
+  spaceRequestParamSchema,
   spaceRoleParamSchema,
   spaceUserParamSchema,
   updateAfkSchema,
@@ -51,6 +62,20 @@ export const spacesRoutes: FastifyPluginAsync<{ service?: SpacesService }> = asy
     return reply.status(200).send({ spaces });
   });
 
+  // POST /spaces/from-template — create space from template (before :id routes)
+  app.post('/spaces/from-template', { preHandler: [authenticateRequest] }, async (request, reply) => {
+    const body = createFromTemplateSchema.parse(request.body ?? {});
+    const created = await service.createSpaceFromTemplate(request.user.userId, body);
+    return reply.status(201).send(created);
+  });
+
+  // GET /spaces/discover — public directory of spaces (before :id routes)
+  app.get('/spaces/discover', { preHandler: [authenticateOptional] }, async (request, reply) => {
+    const query = discoverSpacesQuerySchema.parse(request.query ?? {});
+    const res = await service.discoverSpaces(query, request.user?.userId);
+    return reply.status(200).send(res);
+  });
+
   // POST /spaces/join/:code — join space via invite code (registered before :id ambiguity)
   app.post<{ Params: { code: string } }>(
     '/spaces/join/:code',
@@ -59,6 +84,17 @@ export const spacesRoutes: FastifyPluginAsync<{ service?: SpacesService }> = asy
       const code = request.params.code?.trim();
       const res = await service.joinViaInvite(code, request.user.userId);
       return reply.status(200).send(res);
+    }
+  );
+
+  // GET /spaces/:id/preview — public/private preview card for non-members
+  app.get<{ Params: { id: string } }>(
+    '/spaces/:id/preview',
+    { preHandler: [authenticateOptional] },
+    async (request, reply) => {
+      const { id } = spaceIdParamSchema.parse(request.params);
+      const preview = await service.getSpacePreview(id, request.user?.userId);
+      return reply.status(200).send(preview);
     }
   );
 
@@ -120,6 +156,16 @@ export const spacesRoutes: FastifyPluginAsync<{ service?: SpacesService }> = asy
 
   app.delete<{ Params: { id: string; code: string } }>(
     '/spaces/:id/invites/:code',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id } = spaceIdParamSchema.parse(request.params);
+      await service.revokeInvite(id, request.user.userId, request.params.code);
+      return reply.status(204).send();
+    }
+  );
+
+  app.post<{ Params: { id: string; code: string } }>(
+    '/spaces/:id/invites/:code/revoke',
     { preHandler: [authenticateRequest] },
     async (request, reply) => {
       const { id } = spaceIdParamSchema.parse(request.params);
@@ -641,6 +687,151 @@ export const spacesRoutes: FastifyPluginAsync<{ service?: SpacesService }> = asy
       const { userId } = singleUserIdParamSchema.parse(request.params);
       const prefs = await service.getVoicePreferences(userId);
       return reply.status(200).send(prefs);
+    }
+  );
+
+  // SPACES-4: Join requests (private & public auto-join)
+  app.post<{ Params: { id: string } }>(
+    '/spaces/:id/request-join',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id } = spaceIdParamSchema.parse(request.params);
+      const result = await service.requestJoinSpace(id, request.user.userId);
+      return reply.status(result.status === 'pending' ? 201 : 200).send(result);
+    }
+  );
+
+  app.get<{ Params: { id: string } }>(
+    '/spaces/:id/join-requests',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id } = spaceIdParamSchema.parse(request.params);
+      const query = joinRequestsQuerySchema.parse(request.query ?? {});
+      const list = await service.listJoinRequests(id, request.user.userId, query);
+      return reply.status(200).send(list);
+    }
+  );
+
+  app.post<{ Params: { id: string; requestId: string } }>(
+    '/spaces/:id/join-requests/:requestId/approve',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id, requestId } = spaceRequestParamSchema.parse(request.params);
+      const res = await service.approveJoinRequest(id, requestId, request.user.userId);
+      return reply.status(200).send(res);
+    }
+  );
+
+  app.post<{ Params: { id: string; requestId: string } }>(
+    '/spaces/:id/join-requests/:requestId/reject',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id, requestId } = spaceRequestParamSchema.parse(request.params);
+      const body = rejectJoinRequestSchema.parse(request.body ?? {});
+      const res = await service.rejectJoinRequest(id, requestId, request.user.userId, body.reason);
+      return reply.status(200).send(res);
+    }
+  );
+
+  // SPACES-4: Audit Log
+  app.get<{ Params: { id: string } }>(
+    '/spaces/:id/audit-log',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id } = spaceIdParamSchema.parse(request.params);
+      const query = auditLogQuerySchema.parse(request.query ?? {});
+      const log = await service.getAuditLog(id, request.user.userId, query);
+      return reply.status(200).send(log);
+    }
+  );
+
+  // SPACES-4: Owner Analytics
+  app.get<{ Params: { id: string } }>(
+    '/spaces/:id/analytics',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id } = spaceIdParamSchema.parse(request.params);
+      const query = spaceAnalyticsQuerySchema.parse(request.query ?? {});
+      const analytics = await service.getSpaceAnalytics(id, request.user.userId, query.period);
+      return reply.status(200).send(analytics);
+    }
+  );
+
+  // SPACES-4: Bulk member roles
+  app.post<{ Params: { id: string } }>(
+    '/spaces/:id/members/bulk-roles',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id } = spaceIdParamSchema.parse(request.params);
+      const body = bulkMemberRolesSchema.parse(request.body ?? {});
+      await service.bulkUpdateMemberRoles(id, request.user.userId, body);
+      return reply.status(204).send();
+    }
+  );
+
+  // SPACES-4: Custom emojis
+  app.post<{ Params: { id: string } }>(
+    '/spaces/:id/emojis/upload-url',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id } = spaceIdParamSchema.parse(request.params);
+      const body = emojiUploadUrlSchema.parse(request.body ?? {});
+      const slot = await service.createEmojiUploadUrl(id, request.user.userId, body);
+      return reply.status(200).send(slot);
+    }
+  );
+
+  app.post<{ Params: { id: string } }>(
+    '/spaces/:id/emojis/confirm',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id } = spaceIdParamSchema.parse(request.params);
+      const body = emojiConfirmSchema.parse(request.body ?? {});
+      const emoji = await service.confirmEmojiUpload(id, request.user.userId, body);
+      return reply.status(201).send({ emoji });
+    }
+  );
+
+  app.post<{ Params: { id: string; emojiId: string } }>(
+    '/spaces/:id/emojis/:emojiId/delete',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id, emojiId } = spaceEmojiParamSchema.parse(request.params);
+      await service.deleteEmoji(id, request.user.userId, emojiId);
+      return reply.status(204).send();
+    }
+  );
+
+  app.delete<{ Params: { id: string; emojiId: string } }>(
+    '/spaces/:id/emojis/:emojiId',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id, emojiId } = spaceEmojiParamSchema.parse(request.params);
+      await service.deleteEmoji(id, request.user.userId, emojiId);
+      return reply.status(204).send();
+    }
+  );
+
+  app.get<{ Params: { id: string } }>(
+    '/spaces/:id/emojis',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id } = spaceIdParamSchema.parse(request.params);
+      const emojis = await service.listEmojis(id, request.user.userId);
+      return reply.status(200).send({ emojis });
+    }
+  );
+
+  app.get<{ Params: { id: string } }>(
+    '/internal/spaces/:id/emojis',
+    { preHandler: [authenticateOrInternal] },
+    async (request, reply) => {
+      if (!(request as any).isInternalService) {
+        throw new ForbiddenError('Internal token required', 'forbidden');
+      }
+      const { id } = spaceIdParamSchema.parse(request.params);
+      const emojis = await service.listEmojisInternal(id);
+      return reply.status(200).send({ emojis });
     }
   );
 };

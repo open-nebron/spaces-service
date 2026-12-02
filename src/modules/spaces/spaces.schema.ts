@@ -47,6 +47,10 @@ export const spaceCategoryParamSchema = z.object({
   ),
 });
 
+export const SPACE_VISIBILITIES = ['public', 'unlisted', 'private'] as const;
+export const SPACE_CATEGORIES = ['gaming', 'community', 'study', 'team', 'tech', 'creative', 'general'] as const;
+export const SPACE_TEMPLATE_IDS = ['gaming', 'community', 'study', 'team'] as const;
+
 export const createSpaceSchema = z.object({
   name: z
     .string()
@@ -62,6 +66,8 @@ export const createSpaceSchema = z.object({
     })
     .nullable()
     .optional(),
+  visibility: z.enum(SPACE_VISIBILITIES).optional().default('unlisted'),
+  category: z.string().trim().max(40).nullable().optional(),
 });
 
 export const editSpaceSchema = z
@@ -83,13 +89,17 @@ export const editSpaceSchema = z
       .optional(),
     iconKey: z.string().max(256).nullable().optional(),
     bannerKey: z.string().max(256).nullable().optional(),
+    visibility: z.enum(SPACE_VISIBILITIES).optional(),
+    category: z.string().trim().max(40).nullable().optional(),
   })
   .refine(
     (d) =>
       d.name !== undefined ||
       d.description !== undefined ||
       d.iconKey !== undefined ||
-      d.bannerKey !== undefined,
+      d.bannerKey !== undefined ||
+      d.visibility !== undefined ||
+      d.category !== undefined,
     { message: 'At least one field must be provided' }
   );
 
@@ -306,4 +316,91 @@ export const updateVoicePreferencesSchema = z
 
 export const singleUserIdParamSchema = z.object({
   userId: z.string().refine(isValidUserId, 'Invalid user ID format'),
+});
+
+export const discoverSpacesQuerySchema = z.object({
+  q: z.string().trim().max(100).optional(),
+  category: z.string().trim().max(40).optional(),
+  limit: z.coerce.number().int().min(1).max(50).optional().default(20),
+  before: z.string().trim().optional(),
+});
+
+export const joinRequestsQuerySchema = z.object({
+  status: z.enum(['pending', 'accepted', 'rejected']).optional().default('pending'),
+  limit: z.coerce.number().int().min(1).max(50).optional().default(30),
+  before: z.string().trim().optional(),
+});
+
+export const spaceRequestParamSchema = z.object({
+  id: z.string().regex(/^[0-9a-fA-F]{24}$/, 'Invalid space ID format'),
+  requestId: z.string().regex(/^[0-9a-fA-F]{24}$/, 'Invalid request ID format'),
+});
+
+export const rejectJoinRequestSchema = z.object({
+  reason: z
+    .string()
+    .transform(sanitizeText)
+    .refine((v) => v.length <= 300, 'Reason cannot exceed 300 characters')
+    .nullable()
+    .optional(),
+});
+
+export const auditLogQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(100).optional().default(50),
+  before: z.string().trim().optional(),
+  actorId: z.string().trim().optional(),
+  action: z.string().trim().optional(),
+});
+
+export const spaceAnalyticsQuerySchema = z.object({
+  period: z.enum(['7d', '30d', '90d']).optional().default('30d'),
+});
+
+export const bulkMemberRolesSchema = z
+  .object({
+    userIds: z
+      .array(z.string().refine(isValidUserId, 'Invalid user ID format'))
+      .min(1, 'Select at least 1 user')
+      .max(100, 'Bulk action supports at most 100 users'),
+    addRoles: z.array(z.string().regex(/^[0-9a-fA-F]{24}$/)).max(50).optional().default([]),
+    removeRoles: z.array(z.string().regex(/^[0-9a-fA-F]{24}$/)).max(50).optional().default([]),
+  })
+  .refine((d) => d.addRoles.length > 0 || d.removeRoles.length > 0, {
+    message: 'Specify at least one role to add or remove',
+  });
+
+export const emojiUploadUrlSchema = z.object({
+  contentType: z.enum(['image/png', 'image/gif']),
+  contentLength: z.coerce.number().int().min(1).max(256 * 1024).optional(),
+});
+
+export const emojiConfirmSchema = z.object({
+  name: z
+    .string()
+    .trim()
+    .toLowerCase()
+    .regex(/^[a-z0-9_]{2,32}$/, 'Emoji name must be 2-32 lowercase letters, numbers, or underscores'),
+  objectKey: z.string().min(1).max(300),
+});
+
+export const spaceEmojiParamSchema = z.object({
+  id: z.string().regex(/^[0-9a-fA-F]{24}$/, 'Invalid space ID format'),
+  emojiId: z.string().regex(/^[0-9a-fA-F]{24}$/, 'Invalid emoji ID format'),
+});
+
+export const createFromTemplateSchema = z.object({
+  templateId: z.enum(SPACE_TEMPLATE_IDS),
+  name: z
+    .string()
+    .transform(sanitizeText)
+    .refine((v) => v.length >= 2 && v.length <= 100, {
+      message: 'Space name must be between 2 and 100 characters',
+    }),
+  description: z
+    .string()
+    .transform(sanitizeText)
+    .refine((v) => v.length <= 500, 'Description cannot exceed 500 characters')
+    .nullable()
+    .optional(),
+  visibility: z.enum(SPACE_VISIBILITIES).optional().default('unlisted'),
 });

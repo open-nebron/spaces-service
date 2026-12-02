@@ -80,6 +80,26 @@ export async function authenticateRequest(
 }
 
 /**
+ * Attaches `request.user` when a valid Bearer token is present, but allows anonymous access cleanly.
+ */
+export async function authenticateOptional(
+  request: FastifyRequest,
+  _reply: FastifyReply
+): Promise<void> {
+  const authHeader = request.headers.authorization;
+  if (!authHeader) return;
+  const [scheme, token] = authHeader.split(' ');
+  if (!scheme || scheme.toLowerCase() !== 'bearer' || !token) return;
+  try {
+    const user = await verifyAccessToken(token.trim());
+    request.user = user;
+    await checkUserBanned(user.userId);
+  } catch {
+    request.user = undefined as any;
+  }
+}
+
+/**
  * Allows either service-to-service INTERNAL_TOKEN calls (sets isInternalService=true)
  * OR standard user Bearer JWT authentication.
  */
