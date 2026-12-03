@@ -91,6 +91,7 @@ export const editSpaceSchema = z
     bannerKey: z.string().max(256).nullable().optional(),
     visibility: z.enum(SPACE_VISIBILITIES).optional(),
     category: z.string().trim().max(40).nullable().optional(),
+    encryptionEnabled: z.boolean().optional(),
   })
   .refine(
     (d) =>
@@ -99,9 +100,14 @@ export const editSpaceSchema = z
       d.iconKey !== undefined ||
       d.bannerKey !== undefined ||
       d.visibility !== undefined ||
-      d.category !== undefined,
+      d.category !== undefined ||
+      d.encryptionEnabled !== undefined,
     { message: 'At least one field must be provided' }
   );
+
+export const setSpaceEncryptionSchema = z.object({
+  enabled: z.boolean(),
+});
 
 export const createInviteSchema = z.object({
   maxUses: z.number().int().min(1).max(1000).nullable().optional(),

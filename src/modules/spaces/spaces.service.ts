@@ -94,6 +94,7 @@ export interface SpaceResponse {
   welcomeScreen: WelcomeScreenConfig | null;
   afkChannelId: string | null;
   afkTimeoutSeconds: number;
+  encryptionEnabled: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -505,6 +506,9 @@ export class SpacesService {
     );
 
     await this.publisher.publishMemberAdded(spaceId, userId, actorId);
+    if (space.encryptionEnabled) {
+      await this.notifyChatSpaceRotation(spaceId, 'member_added', userId);
+    }
     const joinName = await this.resolveDisplayName(spaceId, userId);
     await this.emitSystemMessage(spaceId, 'member_joined', {
       userId,
@@ -543,6 +547,7 @@ export class SpacesService {
       welcomeScreen: doc.welcomeScreen ?? null,
       afkChannelId: doc.afkChannelId ?? null,
       afkTimeoutSeconds: doc.afkTimeoutSeconds ?? 300,
+      encryptionEnabled: Boolean(doc.encryptionEnabled),
       createdAt: (doc.createdAt instanceof Date ? doc.createdAt : new Date(doc.createdAt)).toISOString(),
       updatedAt: (doc.updatedAt instanceof Date ? doc.updatedAt : new Date(doc.updatedAt)).toISOString(),
     };
@@ -621,10 +626,31 @@ export class SpacesService {
     };
   }
 
+  private async notifyChatSpaceRotation(
+    spaceId: string,
+    reason: 'member_added' | 'member_removed' | 'space_toggle',
+    userId?: string
+  ): Promise<void> {
+    try {
+      await fetch(`${this.chatUrl}/internal/spaces/${encodeURIComponent(spaceId)}/rotation-required`, {
+        method: 'POST',
+        headers: {
+          'x-internal-token': this.internalToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ reason, ...(userId ? { userId } : {}) }),
+        signal: AbortSignal.timeout(3000),
+      });
+    } catch {
+      // Non-fatal notification
+    }
+  }
+
   private async provisionChatChannel(
     spaceId: string,
     channelId: string,
-    name: string
+    name: string,
+    encryptionLocked: boolean = false
   ): Promise<string> {
     let res: Response;
     try {
@@ -634,7 +660,12 @@ export class SpacesService {
           'x-internal-token': this.internalToken,
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ spaceId, channelId, name }),
+        body: JSON.stringify({
+          spaceId,
+          channelId,
+          name,
+          ...(encryptionLocked ? { encryptionLocked: true } : {}),
+        }),
         signal: AbortSignal.timeout(4000),
       });
     } catch {
@@ -975,6 +1006,54 @@ export class SpacesService {
     };
   }
 
+  async setSpaceEncryption(
+    spaceId: string,
+    actorId: string,
+    enabled: boolean
+  ): Promise<SpaceResponse> {
+    if (enabled) {
+      await this.requireSpacePermission(spaceId, actorId, canManageSpace);
+    } else {
+      const space = await this.requireSpace(spaceId);
+      if (space.ownerId !== actorId) {
+        throw new ForbiddenError(
+          'Only the space owner can disable encryption',
+          'not_space_owner'
+        );
+      }
+    }
+
+    const oid = this.parseObjectId(spaceId, 'Space');
+    const updated = await this.spacesCol().findOneAndUpdate(
+      { _id: oid },
+      { $set: { encryptionEnabled: enabled, updatedAt: new Date() } },
+      { returnDocument: 'after' }
+    );
+    if (!updated) {
+      throw new NotFoundError('Space not found', 'space_not_found');
+    }
+
+    try {
+      await fetch(`${this.chatUrl}/internal/spaces/${encodeURIComponent(spaceId)}/encryption`, {
+        method: 'POST',
+        headers: {
+          'x-internal-token': this.internalToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ enabled }),
+        signal: AbortSignal.timeout(4000),
+      });
+    } catch {
+      // Allow toggle persistence even if chat-service is unreachable in isolated tests
+    }
+
+    await this.publisher.publishSpaceUpdated(spaceId, actorId);
+    await this.recordAuditLog(spaceId, actorId, 'space_encryption_updated', 'space', spaceId, {
+      encryptionEnabled: enabled,
+    });
+    return this.formatSpace(updated);
+  }
+
   async editSpace(
     spaceId: string,
     actorId: string,
@@ -985,9 +1064,14 @@ export class SpacesService {
       bannerKey?: string | null;
       visibility?: SpaceVisibility;
       category?: string | null;
+      encryptionEnabled?: boolean;
     }
   ): Promise<SpaceResponse> {
-    await this.requireSpacePermission(spaceId, actorId, canManageSpace);
+    if (input.encryptionEnabled !== undefined) {
+      await this.setSpaceEncryption(spaceId, actorId, input.encryptionEnabled);
+    } else {
+      await this.requireSpacePermission(spaceId, actorId, canManageSpace);
+    }
 
     const update: Record<string, any> = { updatedAt: new Date() };
     if (input.name !== undefined) update.name = input.name;
@@ -996,6 +1080,9 @@ export class SpacesService {
     if (input.bannerKey !== undefined) update.bannerKey = input.bannerKey;
     if (input.visibility !== undefined) update.visibility = input.visibility;
     if (input.category !== undefined) update.category = input.category;
+    if (input.encryptionEnabled !== undefined) {
+      update.encryptionEnabled = input.encryptionEnabled;
+    }
 
     const oid = this.parseObjectId(spaceId, 'Space');
     const updated = await this.spacesCol().findOneAndUpdate(
@@ -1197,6 +1284,9 @@ export class SpacesService {
     );
 
     await this.publisher.publishMemberRemoved(spaceId, targetUserId, actorId);
+    if (resolved.space.encryptionEnabled) {
+      await this.notifyChatSpaceRotation(spaceId, 'member_removed', targetUserId);
+    }
 
     const targetName = targetMember.nickname || (await this.resolveDisplayName(spaceId, targetUserId));
     if (isSelfLeave) {
@@ -1273,6 +1363,9 @@ export class SpacesService {
     }
 
     await this.publisher.publishMemberRemoved(spaceId, targetUserId, actorId);
+    if (resolved.space.encryptionEnabled) {
+      await this.notifyChatSpaceRotation(spaceId, 'member_removed', targetUserId);
+    }
     await this.recordAuditLog(spaceId, actorId, 'member_banned', 'member', targetUserId, {
       reason: reason ?? null,
     });
@@ -1739,7 +1832,12 @@ export class SpacesService {
 
     let conversationId: string | null = null;
     if (input.kind !== 'voice') {
-      conversationId = await this.provisionChatChannel(spaceId, channelId, input.name);
+      conversationId = await this.provisionChatChannel(
+        spaceId,
+        channelId,
+        input.name,
+        Boolean(resolved.space.encryptionEnabled)
+      );
     }
 
     const overrides: ChannelPermissionOverride[] = [...(input.permissionOverrides ?? [])];

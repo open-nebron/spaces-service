@@ -26,6 +26,7 @@ export interface SpaceDocument {
   welcomeScreen?: WelcomeScreenConfig | null;
   afkChannelId?: string | null;
   afkTimeoutSeconds?: number;
+  encryptionEnabled?: boolean;
   createdAt: Date;
   updatedAt: Date;
 }

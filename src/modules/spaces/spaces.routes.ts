@@ -26,6 +26,7 @@ import {
   rejectJoinRequestSchema,
   reorderSchema,
   resolveMentionsSchema,
+  setSpaceEncryptionSchema,
   singleUserIdParamSchema,
   spaceAnalyticsQuerySchema,
   spaceCategoryParamSchema,
@@ -117,6 +118,18 @@ export const spacesRoutes: FastifyPluginAsync<{ service?: SpacesService }> = asy
       const { id } = spaceIdParamSchema.parse(request.params);
       const body = editSpaceSchema.parse(request.body);
       const updated = await service.editSpace(id, request.user.userId, body);
+      return reply.status(200).send({ space: updated });
+    }
+  );
+
+  // POST /spaces/:id/encryption — enable or disable Space-level channel encryption
+  app.post<{ Params: { id: string } }>(
+    '/spaces/:id/encryption',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id } = spaceIdParamSchema.parse(request.params);
+      const { enabled } = setSpaceEncryptionSchema.parse(request.body);
+      const updated = await service.setSpaceEncryption(id, request.user.userId, enabled);
       return reply.status(200).send({ space: updated });
     }
   );
