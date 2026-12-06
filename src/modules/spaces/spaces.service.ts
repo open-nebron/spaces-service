@@ -2992,6 +2992,16 @@ export class SpacesService {
     };
   }
 
+  async getSpaceMemberIdsInternal(spaceId: string): Promise<{ memberIds: string[] }> {
+    await this.requireSpace(spaceId);
+    const docs = await this.membersCol()
+      .find({ spaceId }, { projection: { userId: 1 } })
+      .toArray();
+    return {
+      memberIds: Array.from(new Set(docs.map((d) => d.userId).filter(Boolean))),
+    };
+  }
+
   private resolveAssetUrl(key: string | null | undefined): string | null {
     if (!key) return null;
     if (key.startsWith('http://') || key.startsWith('https://')) return key;

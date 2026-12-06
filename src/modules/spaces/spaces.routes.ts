@@ -675,6 +675,20 @@ export const spacesRoutes: FastifyPluginAsync<{ service?: SpacesService }> = asy
     }
   );
 
+  // Internal member ID list for chat-service E2E key checks on text channels
+  app.get<{ Params: { id: string } }>(
+    '/internal/spaces/:id/member-ids',
+    { preHandler: [authenticateOrInternal] },
+    async (request, reply) => {
+      if (!(request as any).isInternalService) {
+        throw new ForbiddenError('Internal token required', 'forbidden');
+      }
+      const { id } = spaceIdParamSchema.parse(request.params);
+      const result = await service.getSpaceMemberIdsInternal(id);
+      return reply.status(200).send(result);
+    }
+  );
+
   // Internal AFK config for voice-service monitor
   app.get<{ Params: { id: string } }>(
     '/internal/spaces/:id/afk',
