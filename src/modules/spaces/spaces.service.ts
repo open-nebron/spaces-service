@@ -1781,6 +1781,46 @@ export class SpacesService {
     return this.formatMember(updated, resolved.space.ownerId);
   }
 
+  async addMemberRoleInternal(
+    spaceId: string,
+    targetUserId: string,
+    roleId: string,
+    actorId: string
+  ): Promise<MemberResponse> {
+    const space = await this.spacesCol().findOne({ _id: new ObjectId(spaceId) });
+    if (!space) {
+      throw new NotFoundError('Space not found', 'space_not_found');
+    }
+
+    const role = await this.rolesCol().findOne({ _id: new ObjectId(roleId), spaceId });
+    if (!role) {
+      throw new NotFoundError('Role not found in this space', 'invalid_role');
+    }
+
+    const targetMember = await this.membersCol().findOne({ spaceId, userId: targetUserId });
+    if (!targetMember) {
+      throw new NotFoundError('Member not found', 'member_not_found');
+    }
+
+    const nextRoles = Array.from(new Set([...(targetMember.roles ?? []), roleId]));
+    const updated = await this.membersCol().findOneAndUpdate(
+      { spaceId, userId: targetUserId },
+      { $set: { roles: nextRoles } },
+      { returnDocument: 'after' }
+    );
+    if (!updated) {
+      throw new NotFoundError('Member not found', 'member_not_found');
+    }
+
+    await this.publisher.publishMemberRolesChanged(spaceId, targetUserId, actorId);
+    await this.recordAuditLog(spaceId, actorId, 'member_role_added', 'member', targetUserId, {
+      roleIds: [roleId],
+      botAction: true,
+    });
+
+    return this.formatMember(updated, space.ownerId);
+  }
+
   async listChannels(spaceId: string, actorId: string): Promise<ChannelResponse[]> {
     const resolved = await this.resolveEffectivePermissions(spaceId, actorId);
     if (!resolved.isMember) {

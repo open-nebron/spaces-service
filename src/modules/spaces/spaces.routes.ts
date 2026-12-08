@@ -1,4 +1,5 @@
 import type { FastifyInstance, FastifyPluginAsync } from 'fastify';
+import { z } from 'zod';
 import { authenticateOptional, authenticateOrInternal, authenticateRequest } from '../../auth/hook.js';
 import { ForbiddenError } from '../../utils/errors.js';
 import {
@@ -846,6 +847,32 @@ export const spacesRoutes: FastifyPluginAsync<{ service?: SpacesService }> = asy
       const { id } = spaceIdParamSchema.parse(request.params);
       const emojis = await service.listEmojis(id, request.user.userId);
       return reply.status(200).send({ emojis });
+    }
+  );
+
+  // Internal role assignment for verified bot-gateway (MANAGE_ROLES enforced by bot-gateway)
+  const internalRoleAddParamSchema = z.object({
+    id: spaceIdParamSchema.shape.id,
+    userId: singleUserIdParamSchema.shape.userId,
+    roleId: spaceRoleParamSchema.shape.roleId,
+  });
+
+  app.put<{ Params: { id: string; userId: string; roleId: string } }>(
+    '/internal/spaces/:id/members/:userId/roles/:roleId',
+    { preHandler: [authenticateOrInternal] },
+    async (request, reply) => {
+      if (!(request as any).isInternalService) {
+        throw new ForbiddenError('Internal token required', 'forbidden');
+      }
+      const { id, userId, roleId } = internalRoleAddParamSchema.parse(request.params);
+      const body = z.object({ actorId: z.string().min(1).optional() }).parse(request.body ?? {});
+      const member = await service.addMemberRoleInternal(
+        id,
+        userId,
+        roleId,
+        body.actorId || 'bot'
+      );
+      return reply.status(200).send({ member });
     }
   );
 
