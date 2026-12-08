@@ -1821,6 +1821,117 @@ export class SpacesService {
     return this.formatMember(updated, space.ownerId);
   }
 
+  async installBotInternal(
+    spaceId: string,
+    params: {
+      botId: string;
+      name: string;
+      avatarUrl?: string | null;
+      permissions: string;
+      addedBy: string;
+    }
+  ): Promise<{
+    spaceId: string;
+    botId: string;
+    encryptionEnabled: boolean;
+    installed: true;
+  }> {
+    if (!ObjectId.isValid(spaceId)) {
+      throw new NotFoundError('Space not found', 'space_not_found');
+    }
+    const space = await this.spacesCol().findOne({ _id: new ObjectId(spaceId) });
+    if (!space) {
+      throw new NotFoundError('Space not found', 'space_not_found');
+    }
+
+    if (params.addedBy && params.addedBy !== 'system') {
+      const resolved = await this.resolveEffectivePermissions(spaceId, params.addedBy);
+      if (!resolved.isMember) {
+        throw new ForbiddenError('Installer is not a member of this space', 'not_a_member');
+      }
+      if (!resolved.isOwner && !isAdministrator(resolved.permissions) && !canManageSpace(resolved.permissions)) {
+        throw new ForbiddenError(
+          'Only space owners or administrators can install bots',
+          'missing_permissions'
+        );
+      }
+    }
+
+    const now = new Date();
+    const existingMember = await this.membersCol().findOne({
+      spaceId,
+      userId: params.botId,
+    });
+
+    await this.membersCol().findOneAndUpdate(
+      { spaceId, userId: params.botId },
+      {
+        $set: {
+          nickname: params.name,
+          isBot: true,
+        },
+        $setOnInsert: {
+          spaceId,
+          userId: params.botId,
+          roles: [space.defaultRoleId],
+          joinedAt: now,
+          timeoutUntil: null,
+        },
+      },
+      { upsert: true, returnDocument: 'after' }
+    );
+
+    const existingBots = (space.installedBots ?? []).filter((b) => b.botId !== params.botId);
+    const nextBots = [
+      ...existingBots,
+      {
+        botId: params.botId,
+        name: params.name,
+        avatarUrl: params.avatarUrl ?? null,
+        permissions: params.permissions,
+        addedBy: params.addedBy,
+        addedAt: now.toISOString(),
+      },
+    ];
+
+    await this.spacesCol().updateOne(
+      { _id: new ObjectId(spaceId) },
+      {
+        $set: { installedBots: nextBots, updatedAt: now },
+        ...(!existingMember ? { $inc: { memberCount: 1 } } : {}),
+      }
+    );
+
+    if (!existingMember) {
+      await this.publisher.publishMemberAdded(spaceId, params.botId, params.addedBy);
+    }
+    await this.recordAuditLog(spaceId, params.addedBy, 'bot_added', 'bot', params.botId, {
+      name: params.name,
+      permissions: params.permissions,
+    });
+
+    return {
+      spaceId,
+      botId: params.botId,
+      encryptionEnabled: Boolean(space.encryptionEnabled),
+      installed: true,
+    };
+  }
+
+  async listInstalledBots(
+    spaceId: string,
+    actorId: string
+  ): Promise<{ bots: NonNullable<SpaceDocument['installedBots']>; encryptionEnabled: boolean }> {
+    const resolved = await this.resolveEffectivePermissions(spaceId, actorId);
+    if (!resolved.isMember) {
+      throw new ForbiddenError('You are not a member of this space', 'not_a_member');
+    }
+    return {
+      bots: resolved.space.installedBots ?? [],
+      encryptionEnabled: Boolean(resolved.space.encryptionEnabled),
+    };
+  }
+
   async listChannels(spaceId: string, actorId: string): Promise<ChannelResponse[]> {
     const resolved = await this.resolveEffectivePermissions(spaceId, actorId);
     if (!resolved.isMember) {

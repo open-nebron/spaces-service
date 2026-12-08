@@ -27,6 +27,14 @@ export interface SpaceDocument {
   afkChannelId?: string | null;
   afkTimeoutSeconds?: number;
   encryptionEnabled?: boolean;
+  installedBots?: Array<{
+    botId: string;
+    name: string;
+    avatarUrl: string | null;
+    permissions: string;
+    addedBy: string;
+    addedAt: string;
+  }>;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -80,6 +88,7 @@ export interface MemberDocument {
   userId: string;
   roles: string[];
   nickname: string | null;
+  isBot?: boolean;
   joinedAt: Date;
   timeoutUntil: Date | null;
 }

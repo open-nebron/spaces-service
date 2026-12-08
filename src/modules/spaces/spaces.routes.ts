@@ -888,4 +888,36 @@ export const spacesRoutes: FastifyPluginAsync<{ service?: SpacesService }> = asy
       return reply.status(200).send({ emojis });
     }
   );
+
+  app.get<{ Params: { id: string } }>(
+    '/spaces/:id/bots',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id } = spaceIdParamSchema.parse(request.params);
+      const res = await service.listInstalledBots(id, request.user.userId);
+      return reply.status(200).send(res);
+    }
+  );
+
+  app.post<{ Params: { id: string } }>(
+    '/internal/spaces/:id/bots',
+    { preHandler: [authenticateOrInternal] },
+    async (request, reply) => {
+      if (!(request as any).isInternalService) {
+        throw new ForbiddenError('Internal token required', 'forbidden');
+      }
+      const { id } = spaceIdParamSchema.parse(request.params);
+      const body = z
+        .object({
+          botId: z.string().min(1),
+          name: z.string().min(1),
+          avatarUrl: z.string().nullable().optional(),
+          permissions: z.string().default('0'),
+          addedBy: z.string().min(1),
+        })
+        .parse(request.body ?? {});
+      const result = await service.installBotInternal(id, body);
+      return reply.status(201).send(result);
+    }
+  );
 };
