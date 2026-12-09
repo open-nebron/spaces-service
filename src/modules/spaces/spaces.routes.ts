@@ -888,6 +888,103 @@ export const spacesRoutes: FastifyPluginAsync<{ service?: SpacesService }> = asy
     }
   );
 
+  app.delete<{ Params: { id: string; userId: string; roleId: string } }>(
+    '/internal/spaces/:id/members/:userId/roles/:roleId',
+    { preHandler: [authenticateOrInternal] },
+    async (request, reply) => {
+      if (!(request as any).isInternalService) {
+        throw new ForbiddenError('Internal token required', 'forbidden');
+      }
+      const { id, userId, roleId } = internalRoleAddParamSchema.parse(request.params);
+      const body = z.object({ actorId: z.string().min(1).optional() }).parse(request.body ?? {});
+      const member = await service.removeMemberRoleInternal(
+        id,
+        userId,
+        roleId,
+        body.actorId || 'bot'
+      );
+      return reply.status(200).send({ member });
+    }
+  );
+
+  app.put<{ Params: { id: string; userId: string } }>(
+    '/internal/spaces/:id/bans/:userId',
+    { preHandler: [authenticateOrInternal] },
+    async (request, reply) => {
+      if (!(request as any).isInternalService) {
+        throw new ForbiddenError('Internal token required', 'forbidden');
+      }
+      const { id, userId } = spaceUserParamSchema.parse(request.params);
+      const body = z
+        .object({
+          actorId: z.string().min(1).optional(),
+          reason: z.string().max(500).nullable().optional(),
+        })
+        .parse(request.body ?? {});
+      await service.banMemberInternal(id, userId, body.actorId || 'bot', body.reason ?? null);
+      return reply.status(200).send({ banned: true, userId });
+    }
+  );
+
+  app.delete<{ Params: { id: string; userId: string } }>(
+    '/internal/spaces/:id/bans/:userId',
+    { preHandler: [authenticateOrInternal] },
+    async (request, reply) => {
+      if (!(request as any).isInternalService) {
+        throw new ForbiddenError('Internal token required', 'forbidden');
+      }
+      const { id, userId } = spaceUserParamSchema.parse(request.params);
+      const body = z.object({ actorId: z.string().min(1).optional() }).parse(request.body ?? {});
+      await service.unbanMemberInternal(id, userId, body.actorId || 'bot');
+      return reply.status(204).send();
+    }
+  );
+
+  app.delete<{ Params: { id: string; userId: string } }>(
+    '/internal/spaces/:id/members/:userId',
+    { preHandler: [authenticateOrInternal] },
+    async (request, reply) => {
+      if (!(request as any).isInternalService) {
+        throw new ForbiddenError('Internal token required', 'forbidden');
+      }
+      const { id, userId } = spaceUserParamSchema.parse(request.params);
+      const body = z
+        .object({
+          actorId: z.string().min(1).optional(),
+          reason: z.string().max(500).nullable().optional(),
+        })
+        .parse(request.body ?? {});
+      await service.kickMemberInternal(id, userId, body.actorId || 'bot', body.reason ?? null);
+      return reply.status(204).send();
+    }
+  );
+
+  app.patch<{ Params: { id: string; userId: string } }>(
+    '/internal/spaces/:id/members/:userId',
+    { preHandler: [authenticateOrInternal] },
+    async (request, reply) => {
+      if (!(request as any).isInternalService) {
+        throw new ForbiddenError('Internal token required', 'forbidden');
+      }
+      const { id, userId } = spaceUserParamSchema.parse(request.params);
+      const body = z
+        .object({
+          actorId: z.string().min(1).optional(),
+          communication_disabled_until: z.string().nullable(),
+          reason: z.string().max(500).nullable().optional(),
+        })
+        .parse(request.body ?? {});
+      const member = await service.timeoutMemberInternal(
+        id,
+        userId,
+        body.actorId || 'bot',
+        body.communication_disabled_until,
+        body.reason ?? null
+      );
+      return reply.status(200).send({ member });
+    }
+  );
+
   app.get<{ Params: { id: string } }>(
     '/internal/spaces/:id/emojis',
     { preHandler: [authenticateOrInternal] },

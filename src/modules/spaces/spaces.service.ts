@@ -1838,6 +1838,181 @@ export class SpacesService {
     return this.formatMember(updated, space.ownerId);
   }
 
+  async removeMemberRoleInternal(
+    spaceId: string,
+    targetUserId: string,
+    roleId: string,
+    actorId: string
+  ): Promise<MemberResponse> {
+    const space = await this.spacesCol().findOne({ _id: new ObjectId(spaceId) });
+    if (!space) {
+      throw new NotFoundError('Space not found', 'space_not_found');
+    }
+
+    const targetMember = await this.membersCol().findOne({ spaceId, userId: targetUserId });
+    if (!targetMember) {
+      throw new NotFoundError('Member not found', 'member_not_found');
+    }
+
+    const nextRoles = (targetMember.roles ?? []).filter((r) => r !== roleId);
+    const updated = await this.membersCol().findOneAndUpdate(
+      { spaceId, userId: targetUserId },
+      { $set: { roles: nextRoles } },
+      { returnDocument: 'after' }
+    );
+    if (!updated) {
+      throw new NotFoundError('Member not found', 'member_not_found');
+    }
+
+    await this.publisher.publishMemberRolesChanged(spaceId, targetUserId, actorId);
+    await this.recordAuditLog(spaceId, actorId, 'member_role_removed', 'member', targetUserId, {
+      roleIds: [roleId],
+      botAction: true,
+    });
+
+    return this.formatMember(updated, space.ownerId);
+  }
+
+  async banMemberInternal(
+    spaceId: string,
+    targetUserId: string,
+    actorId: string,
+    reason?: string | null
+  ): Promise<void> {
+    const space = await this.spacesCol().findOne({ _id: new ObjectId(spaceId) });
+    if (!space) {
+      throw new NotFoundError('Space not found', 'space_not_found');
+    }
+    if (targetUserId === space.ownerId) {
+      throw new ForbiddenError('Space owner cannot be banned', 'cannot_ban_owner');
+    }
+
+    const targetMember = await this.membersCol().findOne({ spaceId, userId: targetUserId });
+    const now = new Date();
+    await this.bansCol().updateOne(
+      { spaceId, userId: targetUserId },
+      {
+        $set: {
+          spaceId,
+          userId: targetUserId,
+          bannedBy: actorId,
+          reason: reason ?? null,
+          createdAt: now,
+        },
+      },
+      { upsert: true }
+    );
+
+    if (targetMember) {
+      await this.membersCol().deleteOne({ spaceId, userId: targetUserId });
+      await this.spacesCol().updateOne(
+        { _id: space._id, memberCount: { $gt: 0 } },
+        { $inc: { memberCount: -1 }, $set: { updatedAt: now } }
+      );
+    }
+
+    await this.publisher.publishMemberRemoved(spaceId, targetUserId, actorId);
+    await this.publisher.publishMemberBanned(spaceId, targetUserId, actorId, reason ?? null);
+    if (space.encryptionEnabled) {
+      await this.notifyChatSpaceRotation(spaceId, 'member_removed', targetUserId);
+    }
+    await this.recordAuditLog(spaceId, actorId, 'member_banned', 'member', targetUserId, {
+      reason: reason ?? null,
+      botAction: true,
+    });
+  }
+
+  async unbanMemberInternal(
+    spaceId: string,
+    targetUserId: string,
+    actorId: string
+  ): Promise<void> {
+    const res = await this.bansCol().deleteOne({ spaceId, userId: targetUserId });
+    if (res.deletedCount === 0) {
+      throw new NotFoundError('Ban record not found', 'ban_not_found');
+    }
+    await this.recordAuditLog(spaceId, actorId, 'member_unbanned', 'member', targetUserId, {
+      botAction: true,
+    });
+  }
+
+  async kickMemberInternal(
+    spaceId: string,
+    targetUserId: string,
+    actorId: string,
+    reason?: string | null
+  ): Promise<void> {
+    const space = await this.spacesCol().findOne({ _id: new ObjectId(spaceId) });
+    if (!space) {
+      throw new NotFoundError('Space not found', 'space_not_found');
+    }
+    if (targetUserId === space.ownerId) {
+      throw new ForbiddenError('Space owner cannot be kicked', 'cannot_kick_owner');
+    }
+
+    const del = await this.membersCol().deleteOne({ spaceId, userId: targetUserId });
+    if (del.deletedCount === 0) {
+      throw new NotFoundError('Member not found', 'member_not_found');
+    }
+
+    await this.spacesCol().updateOne(
+      { _id: space._id, memberCount: { $gt: 0 } },
+      { $inc: { memberCount: -1 }, $set: { updatedAt: new Date() } }
+    );
+    await this.publisher.publishMemberRemoved(spaceId, targetUserId, actorId);
+    if (space.encryptionEnabled) {
+      await this.notifyChatSpaceRotation(spaceId, 'member_removed', targetUserId);
+    }
+    await this.recordAuditLog(spaceId, actorId, 'member_kicked', 'member', targetUserId, {
+      reason: reason ?? null,
+      botAction: true,
+    });
+  }
+
+  async timeoutMemberInternal(
+    spaceId: string,
+    targetUserId: string,
+    actorId: string,
+    communicationDisabledUntil: string | null,
+    reason?: string | null
+  ): Promise<MemberResponse> {
+    const space = await this.spacesCol().findOne({ _id: new ObjectId(spaceId) });
+    if (!space) {
+      throw new NotFoundError('Space not found', 'space_not_found');
+    }
+    if (targetUserId === space.ownerId) {
+      throw new ForbiddenError('Space owner cannot be timed out', 'cannot_timeout_owner');
+    }
+
+    let nextTimeout: Date | null = null;
+    if (communicationDisabledUntil !== null) {
+      const parsedDate = new Date(communicationDisabledUntil);
+      if (Number.isNaN(parsedDate.getTime())) {
+        throw new BadRequestError('Invalid communication_disabled_until ISO date', 'invalid_date');
+      }
+      nextTimeout = parsedDate;
+    }
+
+    const updated = await this.membersCol().findOneAndUpdate(
+      { spaceId, userId: targetUserId },
+      { $set: { timeoutUntil: nextTimeout } },
+      { returnDocument: 'after' }
+    );
+    if (!updated) {
+      throw new NotFoundError('Member not found', 'member_not_found');
+    }
+
+    const iso = nextTimeout ? nextTimeout.toISOString() : null;
+    await this.publisher.publishMemberTimedOut(spaceId, targetUserId, iso, actorId);
+    await this.recordAuditLog(spaceId, actorId, 'member_timed_out', 'member', targetUserId, {
+      timeoutUntil: iso,
+      reason: reason ?? null,
+      botAction: true,
+    });
+
+    return this.formatMember(updated, space.ownerId);
+  }
+
   async installBotInternal(
     spaceId: string,
     params: {

@@ -623,5 +623,94 @@ describe('SPACES-4: Discovery, Join Requests, Audit Log, Invites, Analytics, Bul
       });
       expect(denied.statusCode).toBe(403);
     });
+
+    it('supports internal bot moderation endpoints (role remove, timeout, kick, ban, unban)', async () => {
+      const space = (
+        await app.inject({
+          method: 'POST',
+          url: '/spaces',
+          headers: { authorization: `Bearer ${tokenOwner}` },
+          payload: { name: 'Bot Mod Space', visibility: 'public' },
+        })
+      ).json().space;
+
+      const joinRes = await app.inject({
+        method: 'POST',
+        url: `/spaces/${space.id}/request-join`,
+        headers: { authorization: `Bearer ${tokenA}` },
+      });
+      expect(joinRes.statusCode).toBe(200);
+
+      const role = (
+        await app.inject({
+          method: 'POST',
+          url: `/spaces/${space.id}/roles`,
+          headers: { authorization: `Bearer ${tokenOwner}` },
+          payload: { name: 'Helper', permissions: '0' },
+        })
+      ).json().role;
+
+      const addRoleRes = await app.inject({
+        method: 'PUT',
+        url: `/internal/spaces/${space.id}/members/${memberA}/roles/${role.id}`,
+        headers: { 'x-internal-token': env.INTERNAL_TOKEN },
+        payload: { actorId: 'bot_1' },
+      });
+      expect(addRoleRes.statusCode).toBe(200);
+      expect(addRoleRes.json().member.roles).toContain(role.id);
+
+      const remRoleRes = await app.inject({
+        method: 'DELETE',
+        url: `/internal/spaces/${space.id}/members/${memberA}/roles/${role.id}`,
+        headers: { 'x-internal-token': env.INTERNAL_TOKEN },
+        payload: { actorId: 'bot_1' },
+      });
+      expect(remRoleRes.statusCode).toBe(200);
+      expect(remRoleRes.json().member.roles).not.toContain(role.id);
+
+      const until = new Date(Date.now() + 600_000).toISOString();
+      const timeoutRes = await app.inject({
+        method: 'PATCH',
+        url: `/internal/spaces/${space.id}/members/${memberA}`,
+        headers: { 'x-internal-token': env.INTERNAL_TOKEN },
+        payload: { actorId: 'bot_1', communication_disabled_until: until, reason: 'Calm down' },
+      });
+      expect(timeoutRes.statusCode).toBe(200);
+      expect(timeoutRes.json().member.timeoutUntil).toBe(until);
+
+      const clearTimeoutRes = await app.inject({
+        method: 'PATCH',
+        url: `/internal/spaces/${space.id}/members/${memberA}`,
+        headers: { 'x-internal-token': env.INTERNAL_TOKEN },
+        payload: { actorId: 'bot_1', communication_disabled_until: null },
+      });
+      expect(clearTimeoutRes.statusCode).toBe(200);
+      expect(clearTimeoutRes.json().member.timeoutUntil).toBeNull();
+
+      const kickRes = await app.inject({
+        method: 'DELETE',
+        url: `/internal/spaces/${space.id}/members/${memberA}`,
+        headers: { 'x-internal-token': env.INTERNAL_TOKEN },
+        payload: { actorId: 'bot_1', reason: 'Warned' },
+      });
+      expect(kickRes.statusCode).toBe(204);
+
+      const banRes = await app.inject({
+        method: 'PUT',
+        url: `/internal/spaces/${space.id}/bans/${memberA}`,
+        headers: { 'x-internal-token': env.INTERNAL_TOKEN },
+        payload: { actorId: 'bot_1', reason: 'Spamming' },
+      });
+      expect(banRes.statusCode).toBe(200);
+      expect(banRes.json().banned).toBe(true);
+
+      const unbanRes = await app.inject({
+        method: 'DELETE',
+        url: `/internal/spaces/${space.id}/bans/${memberA}`,
+        headers: { 'x-internal-token': env.INTERNAL_TOKEN },
+        payload: { actorId: 'bot_1' },
+      });
+      expect(unbanRes.statusCode).toBe(204);
+    });
   });
 });
