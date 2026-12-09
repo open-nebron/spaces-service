@@ -129,6 +129,54 @@ export class SpacesEventPublisher {
     });
   }
 
+  async publishMemberUpdated(
+    spaceId: string,
+    userId: string,
+    patch: { nickname?: string | null; roles?: string[]; timeoutUntil?: string | null },
+    by: string
+  ): Promise<void> {
+    await this.invalidateSpacePermissionsCache(spaceId);
+    await this.publish('spaces.member.updated', {
+      spaceId,
+      userId,
+      ...patch,
+      by,
+      at: new Date().toISOString(),
+    });
+  }
+
+  async publishMemberBanned(
+    spaceId: string,
+    userId: string,
+    bannedBy: string,
+    reason?: string | null
+  ): Promise<void> {
+    await this.invalidateSpacePermissionsCache(spaceId);
+    await this.publish('spaces.member.banned', {
+      spaceId,
+      userId,
+      bannedBy,
+      reason: reason ?? null,
+      at: new Date().toISOString(),
+    });
+  }
+
+  async publishMemberTimedOut(
+    spaceId: string,
+    userId: string,
+    timeoutUntil: string | null,
+    by: string
+  ): Promise<void> {
+    await this.invalidateSpacePermissionsCache(spaceId);
+    await this.publish('spaces.member.timed_out', {
+      spaceId,
+      userId,
+      timeoutUntil,
+      by,
+      at: new Date().toISOString(),
+    });
+  }
+
   async publishChannelCreated(
     spaceId: string,
     channelId: string,

@@ -1379,6 +1379,7 @@ export class SpacesService {
     }
 
     await this.publisher.publishMemberRemoved(spaceId, targetUserId, actorId);
+    await this.publisher.publishMemberBanned(spaceId, targetUserId, actorId, reason ?? null);
     if (resolved.space.encryptionEnabled) {
       await this.notifyChatSpaceRotation(spaceId, 'member_removed', targetUserId);
     }
@@ -2853,6 +2854,12 @@ export class SpacesService {
     await this.membersCol().updateOne(
       { spaceId, userId: targetUserId },
       { $set: { nickname: nickname ?? null } }
+    );
+    await this.publisher.publishMemberUpdated(
+      spaceId,
+      targetUserId,
+      { nickname: nickname ?? null, roles: targetMember.roles ?? [] },
+      actorId
     );
   }
 
