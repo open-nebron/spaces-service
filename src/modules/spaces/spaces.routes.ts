@@ -677,6 +677,19 @@ export const spacesRoutes: FastifyPluginAsync<{ service?: SpacesService }> = asy
     }
   );
 
+  app.get<{ Params: { chId: string } }>(
+    '/internal/channels/:chId',
+    { preHandler: [authenticateOrInternal] },
+    async (request, reply) => {
+      if (!(request as any).isInternalService) {
+        throw new ForbiddenError('Internal token required', 'forbidden');
+      }
+      const chId = z.string().regex(/^[0-9a-fA-F]{24}$/).parse(request.params.chId);
+      const meta = await service.getChannelMetaByIdInternal(chId);
+      return reply.status(200).send(meta);
+    }
+  );
+
   // Internal member ID list for chat-service E2E key checks on text channels
   app.get<{ Params: { id: string } }>(
     '/internal/spaces/:id/member-ids',

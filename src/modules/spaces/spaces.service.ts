@@ -3341,6 +3341,27 @@ export class SpacesService {
     };
   }
 
+  async getChannelMetaByIdInternal(channelId: string): Promise<{
+    id: string;
+    spaceId: string;
+    kind: 'text' | 'voice' | 'announcement' | 'forum';
+    slowModeSeconds: number;
+    conversationId: string | null;
+  }> {
+    const chOid = this.parseObjectId(channelId, 'Channel');
+    const channel = await this.channelsCol().findOne({ _id: chOid });
+    if (!channel) {
+      throw new NotFoundError('Channel not found', 'channel_not_found');
+    }
+    return {
+      id: channel._id.toString(),
+      spaceId: channel.spaceId,
+      kind: channel.kind,
+      slowModeSeconds: channel.slowModeSeconds ?? 0,
+      conversationId: channel.conversationId ?? null,
+    };
+  }
+
   async getSpaceMemberIdsInternal(spaceId: string): Promise<{ memberIds: string[] }> {
     await this.requireSpace(spaceId);
     const docs = await this.membersCol()
