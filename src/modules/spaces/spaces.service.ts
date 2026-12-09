@@ -3351,6 +3351,24 @@ export class SpacesService {
     };
   }
 
+  async checkUserInSpacesInternal(
+    userId: string,
+    spaceIds: string[]
+  ): Promise<{ sharesSpace: boolean; spaceId: string | null }> {
+    const cleanIds = Array.from(new Set(spaceIds.filter(Boolean)));
+    if (cleanIds.length === 0) {
+      return { sharesSpace: false, spaceId: null };
+    }
+    const doc = await this.membersCol().findOne(
+      { userId, spaceId: { $in: cleanIds } },
+      { projection: { spaceId: 1 } }
+    );
+    return {
+      sharesSpace: Boolean(doc),
+      spaceId: doc?.spaceId ?? null,
+    };
+  }
+
   private resolveAssetUrl(key: string | null | undefined): string | null {
     if (!key) return null;
     if (key.startsWith('http://') || key.startsWith('https://')) return key;

@@ -711,6 +711,30 @@ describe('SPACES-4: Discovery, Join Requests, Audit Log, Invites, Analytics, Bul
         payload: { actorId: 'bot_1' },
       });
       expect(unbanRes.statusCode).toBe(204);
+
+      const shareMember = await app.inject({
+        method: 'POST',
+        url: '/internal/spaces/check-user-membership',
+        headers: { 'x-internal-token': env.INTERNAL_TOKEN },
+        payload: { userId: memberB, spaceIds: [space.id] },
+      });
+      expect(shareMember.statusCode).toBe(200);
+      expect(shareMember.json().sharesSpace).toBe(false);
+
+      await app.inject({
+        method: 'POST',
+        url: `/spaces/${space.id}/request-join`,
+        headers: { authorization: `Bearer ${tokenB}` },
+      });
+      const shareMemberAfter = await app.inject({
+        method: 'POST',
+        url: '/internal/spaces/check-user-membership',
+        headers: { 'x-internal-token': env.INTERNAL_TOKEN },
+        payload: { userId: memberB, spaceIds: [space.id] },
+      });
+      expect(shareMemberAfter.statusCode).toBe(200);
+      expect(shareMemberAfter.json().sharesSpace).toBe(true);
+      expect(shareMemberAfter.json().spaceId).toBe(space.id);
     });
   });
 });

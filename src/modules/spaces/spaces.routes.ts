@@ -1029,4 +1029,22 @@ export const spacesRoutes: FastifyPluginAsync<{ service?: SpacesService }> = asy
       return reply.status(201).send(result);
     }
   );
+
+  app.post(
+    '/internal/spaces/check-user-membership',
+    { preHandler: [authenticateOrInternal] },
+    async (request, reply) => {
+      if (!(request as any).isInternalService) {
+        throw new ForbiddenError('Internal token required', 'forbidden');
+      }
+      const body = z
+        .object({
+          userId: z.string().min(1),
+          spaceIds: z.array(z.string().min(1)).max(500),
+        })
+        .parse(request.body ?? {});
+      const result = await service.checkUserInSpacesInternal(body.userId, body.spaceIds);
+      return reply.status(200).send(result);
+    }
+  );
 };
