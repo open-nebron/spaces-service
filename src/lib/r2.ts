@@ -6,11 +6,23 @@ import { env } from '../config/env.js';
 export const ACCEPTED_EMOJI_TYPES = ['image/png', 'image/gif'] as const;
 export type AcceptedEmojiType = (typeof ACCEPTED_EMOJI_TYPES)[number];
 
+export const ACCEPTED_SPACE_ASSET_IMAGE_TYPES = [
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+] as const;
+export type AcceptedSpaceAssetImageType = (typeof ACCEPTED_SPACE_ASSET_IMAGE_TYPES)[number];
+export type SpaceAssetKind = 'icon' | 'banner';
+
 export const MAX_EMOJI_BYTES = 256 * 1024; // 256KB
 export const MAX_EMOJI_DIMENSION = 128;
+export const MAX_SPACE_ASSET_BYTES = 5 * 1024 * 1024; // 5MB
 
-const MIME_TO_EXT: Record<AcceptedEmojiType, string> = {
+const MIME_TO_EXT: Record<AcceptedSpaceAssetImageType, string> = {
   'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/webp': 'webp',
   'image/gif': 'gif',
 };
 
@@ -56,26 +68,26 @@ export interface EmojiPresignedSlot {
   maxBytes: number;
 }
 
-export async function createEmojiPresignedUpload(
-  spaceId: string,
-  contentType: AcceptedEmojiType
-): Promise<EmojiPresignedSlot> {
+async function createPresignedMediaPost(params: {
+  objectKey: string;
+  contentType: string;
+  maxBytes: number;
+}): Promise<EmojiPresignedSlot> {
   const s3 = getSpacesS3Client();
-  const objectKey = generateEmojiObjectKey(spaceId, contentType);
   const expiresInSeconds = 300;
 
   const presignedPost: PresignedPost = await createPresignedPost(s3, {
     Bucket: env.R2_BUCKET,
-    Key: objectKey,
+    Key: params.objectKey,
     Conditions: [
-      ['content-length-range', 1, MAX_EMOJI_BYTES],
-      ['eq', '$Content-Type', contentType],
-      ['eq', '$key', objectKey],
+      ['content-length-range', 1, params.maxBytes],
+      ['eq', '$Content-Type', params.contentType],
+      ['eq', '$key', params.objectKey],
       ['eq', '$success_action_status', '204'],
     ],
     Fields: {
-      'Content-Type': contentType,
-      key: objectKey,
+      'Content-Type': params.contentType,
+      key: params.objectKey,
       success_action_status: '204',
     },
     Expires: expiresInSeconds,
@@ -91,10 +103,34 @@ export async function createEmojiPresignedUpload(
   return {
     uploadUrl,
     fields: presignedPost.fields,
-    objectKey,
+    objectKey: params.objectKey,
     expiresAt: new Date(Date.now() + expiresInSeconds * 1000).toISOString(),
-    maxBytes: MAX_EMOJI_BYTES,
+    maxBytes: params.maxBytes,
   };
+}
+
+export async function createEmojiPresignedUpload(
+  spaceId: string,
+  contentType: AcceptedEmojiType
+): Promise<EmojiPresignedSlot> {
+  return createPresignedMediaPost({
+    objectKey: generateEmojiObjectKey(spaceId, contentType),
+    contentType,
+    maxBytes: MAX_EMOJI_BYTES,
+  });
+}
+
+export async function createSpaceAssetPresignedUpload(
+  spaceId: string,
+  kind: SpaceAssetKind,
+  contentType: AcceptedSpaceAssetImageType
+): Promise<EmojiPresignedSlot> {
+  const ext = MIME_TO_EXT[contentType];
+  return createPresignedMediaPost({
+    objectKey: `spaces/${spaceId}/${kind}/${crypto.randomUUID()}.${ext}`,
+    contentType,
+    maxBytes: MAX_SPACE_ASSET_BYTES,
+  });
 }
 
 /**

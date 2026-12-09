@@ -30,6 +30,7 @@ import {
   setSpaceEncryptionSchema,
   singleUserIdParamSchema,
   spaceAnalyticsQuerySchema,
+  spaceAssetUploadUrlSchema,
   spaceCategoryParamSchema,
   spaceChannelParamSchema,
   spaceChannelUserParamSchema,
@@ -847,6 +848,17 @@ export const spacesRoutes: FastifyPluginAsync<{ service?: SpacesService }> = asy
       const { id } = spaceIdParamSchema.parse(request.params);
       const emojis = await service.listEmojis(id, request.user.userId);
       return reply.status(200).send({ emojis });
+    }
+  );
+
+  app.post<{ Params: { id: string } }>(
+    '/spaces/:id/assets/upload-url',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const { id } = spaceIdParamSchema.parse(request.params);
+      const body = spaceAssetUploadUrlSchema.parse(request.body ?? {});
+      const slot = await service.createSpaceAssetUploadUrl(id, request.user.userId, body);
+      return reply.status(200).send(slot);
     }
   );
 

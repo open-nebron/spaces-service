@@ -380,6 +380,12 @@ export const emojiUploadUrlSchema = z.object({
   contentLength: z.coerce.number().int().min(1).max(256 * 1024).optional(),
 });
 
+export const spaceAssetUploadUrlSchema = z.object({
+  kind: z.enum(['icon', 'banner']),
+  contentType: z.enum(['image/png', 'image/jpeg', 'image/webp', 'image/gif']),
+  contentLength: z.coerce.number().int().min(1).max(5 * 1024 * 1024).optional(),
+});
+
 export const emojiConfirmSchema = z.object({
   name: z
     .string()

@@ -586,5 +586,42 @@ describe('SPACES-4: Discovery, Join Requests, Audit Log, Invites, Analytics, Bul
         expect.arrayContaining(['general', 'announcements', 'clips', 'memes', 'General', 'Gaming 1', 'Gaming 2'])
       );
     });
+
+    it('issues presigned upload URLs for Space icon and banner assets for authorized managers', async () => {
+      const space = (
+        await app.inject({
+          method: 'POST',
+          url: '/spaces',
+          headers: { authorization: `Bearer ${tokenOwner}` },
+          payload: { name: 'Gallery Space' },
+        })
+      ).json().space;
+
+      const iconSlot = await app.inject({
+        method: 'POST',
+        url: `/spaces/${space.id}/assets/upload-url`,
+        headers: { authorization: `Bearer ${tokenOwner}` },
+        payload: { kind: 'icon', contentType: 'image/jpeg', contentLength: 65536 },
+      });
+      expect(iconSlot.statusCode).toBe(200);
+      expect(iconSlot.json().objectKey).toContain(`spaces/${space.id}/icon/`);
+
+      const bannerSlot = await app.inject({
+        method: 'POST',
+        url: `/spaces/${space.id}/assets/upload-url`,
+        headers: { authorization: `Bearer ${tokenOwner}` },
+        payload: { kind: 'banner', contentType: 'image/png', contentLength: 131072 },
+      });
+      expect(bannerSlot.statusCode).toBe(200);
+      expect(bannerSlot.json().objectKey).toContain(`spaces/${space.id}/banner/`);
+
+      const denied = await app.inject({
+        method: 'POST',
+        url: `/spaces/${space.id}/assets/upload-url`,
+        headers: { authorization: `Bearer ${tokenOutsider}` },
+        payload: { kind: 'icon', contentType: 'image/png', contentLength: 1024 },
+      });
+      expect(denied.statusCode).toBe(403);
+    });
   });
 });

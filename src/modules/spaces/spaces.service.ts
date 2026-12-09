@@ -54,15 +54,20 @@ import { getRedisClient } from '../../db/redis.js';
 import { env } from '../../config/env.js';
 import {
   ACCEPTED_EMOJI_TYPES,
+  ACCEPTED_SPACE_ASSET_IMAGE_TYPES,
   computeEmojiPublicUrl,
   createEmojiPresignedUpload,
+  createSpaceAssetPresignedUpload,
   deleteEmojiObject,
   isValidEmojiKey,
   MAX_EMOJI_BYTES,
+  MAX_SPACE_ASSET_BYTES,
   verifyUploadedEmojiObject,
   type AcceptedEmojiType,
+  type AcceptedSpaceAssetImageType,
   type EmojiPresignedSlot,
   type EmojiVerifierFn,
+  type SpaceAssetKind,
 } from '../../lib/r2.js';
 import {
   BadRequestError,
@@ -198,6 +203,11 @@ export interface SpacesServiceConfig {
   redis?: Redis;
   emojiVerifier?: EmojiVerifierFn;
   emojiPresignFn?: (spaceId: string, contentType: AcceptedEmojiType) => Promise<EmojiPresignedSlot>;
+  assetPresignFn?: (
+    spaceId: string,
+    kind: SpaceAssetKind,
+    contentType: AcceptedSpaceAssetImageType
+  ) => Promise<EmojiPresignedSlot>;
 }
 
 export class SpacesService {
@@ -210,6 +220,11 @@ export class SpacesService {
   private customRedis?: Redis;
   private emojiVerifier: EmojiVerifierFn;
   private emojiPresignFn: (spaceId: string, contentType: AcceptedEmojiType) => Promise<EmojiPresignedSlot>;
+  private assetPresignFn: (
+    spaceId: string,
+    kind: SpaceAssetKind,
+    contentType: AcceptedSpaceAssetImageType
+  ) => Promise<EmojiPresignedSlot>;
 
   constructor(
     customDb?: Db,
@@ -225,6 +240,7 @@ export class SpacesService {
     this.customRedis = config?.redis;
     this.emojiVerifier = config?.emojiVerifier ?? verifyUploadedEmojiObject;
     this.emojiPresignFn = config?.emojiPresignFn ?? createEmojiPresignedUpload;
+    this.assetPresignFn = config?.assetPresignFn ?? createSpaceAssetPresignedUpload;
   }
 
   private getOptionalRedis(): Redis | null {
@@ -3819,6 +3835,27 @@ export class SpacesService {
       addRoles,
       removeRoles,
     });
+  }
+
+  async createSpaceAssetUploadUrl(
+    spaceId: string,
+    actorId: string,
+    input: { kind: SpaceAssetKind; contentType: AcceptedSpaceAssetImageType; contentLength?: number }
+  ): Promise<EmojiPresignedSlot> {
+    await this.requireSpacePermission(spaceId, actorId, canManageSpace);
+    if (!ACCEPTED_SPACE_ASSET_IMAGE_TYPES.includes(input.contentType)) {
+      throw new BadRequestError(
+        'Space image must be image/png, image/jpeg, image/webp, or image/gif',
+        'invalid_asset_type'
+      );
+    }
+    if (input.contentLength !== undefined && input.contentLength > MAX_SPACE_ASSET_BYTES) {
+      throw new BadRequestError(
+        `Space asset must not exceed ${MAX_SPACE_ASSET_BYTES} bytes`,
+        'asset_too_large'
+      );
+    }
+    return this.assetPresignFn(spaceId, input.kind, input.contentType);
   }
 
   async createEmojiUploadUrl(
