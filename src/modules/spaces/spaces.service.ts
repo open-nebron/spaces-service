@@ -2105,7 +2105,7 @@ export class SpacesService {
     return {
       spaceId,
       botId: params.botId,
-      encryptionEnabled: Boolean(space.encryptionEnabled),
+      encryptionEnabled: false,
       installed: true,
     };
   }
@@ -2120,7 +2120,7 @@ export class SpacesService {
     }
     return {
       bots: resolved.space.installedBots ?? [],
-      encryptionEnabled: Boolean(resolved.space.encryptionEnabled),
+      encryptionEnabled: false,
     };
   }
 
