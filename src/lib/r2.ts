@@ -38,7 +38,7 @@ export function getSpacesS3Client(): S3Client {
       accessKeyId: env.R2_ACCESS_KEY_ID,
       secretAccessKey: env.R2_SECRET_ACCESS_KEY,
     },
-    forcePathStyle: !isProd,
+    forcePathStyle: !env.R2_ENDPOINT.includes('cloudflarestorage.com'),
   });
   return s3ClientInstance;
 }

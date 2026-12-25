@@ -2581,6 +2581,147 @@ export class SpacesService {
     return result;
   }
 
+  async getActiveFriendsInVoice(
+    actorUserId: string,
+    friendUserIds: string[]
+  ): Promise<{
+    active: Array<{
+      userId: string;
+      isCommonSpace: boolean;
+      canJoin: boolean;
+      spaceId: string | null;
+      spaceName: string | null;
+      spaceIconUrl: string | null;
+      channelId: string | null;
+      channelName: string | null;
+      muted: boolean;
+      deafened: boolean;
+      joinedAt?: string;
+    }>;
+  }> {
+    const allowedSet = new Set(
+      (friendUserIds || []).filter((id) => typeof id === 'string' && id.trim() && id !== actorUserId)
+    );
+    if (allowedSet.size === 0) return { active: [] };
+
+    let res: Response;
+    try {
+      res = await fetch(`${this.voiceUrl}/internal/spaces/active-voice-users`, {
+        method: 'GET',
+        headers: {
+          'x-internal-token': this.internalToken,
+          'Content-Type': 'application/json',
+        },
+        signal: AbortSignal.timeout(3000),
+      });
+    } catch {
+      return { active: [] };
+    }
+    if (!res.ok) return { active: [] };
+
+    const data = (await res.json()) as {
+      participants?: Array<{
+        userId: string;
+        spaceId: string;
+        channelId: string;
+        muted?: boolean;
+        deafened?: boolean;
+        joinedAt?: string;
+      }>;
+    };
+    const matched = (data.participants || []).filter((p) => p.userId && allowedSet.has(p.userId));
+    if (matched.length === 0) return { active: [] };
+
+    const spaceIds = Array.from(new Set(matched.map((p) => p.spaceId)));
+    const channelIds = Array.from(new Set(matched.map((p) => p.channelId)));
+
+    const myMemberships = await this.membersCol()
+      .find({ userId: actorUserId, spaceId: { $in: spaceIds } }, { projection: { spaceId: 1 } })
+      .toArray();
+    const commonSpaceIds = new Set(myMemberships.map((m) => m.spaceId));
+
+    const spaceMap = new Map<string, { name: string; iconUrl: string | null }>();
+    const channelMap = new Map<string, { name: string }>();
+
+    if (commonSpaceIds.size > 0) {
+      const commonOids = Array.from(commonSpaceIds)
+        .filter((id) => ObjectId.isValid(id))
+        .map((id) => new ObjectId(id));
+      const chOids = channelIds
+        .filter((id) => ObjectId.isValid(id))
+        .map((id) => new ObjectId(id));
+      const [spacesDocs, channelDocs] = await Promise.all([
+        commonOids.length > 0
+          ? this.spacesCol()
+              .find({ _id: { $in: commonOids } }, { projection: { name: 1, iconKey: 1 } })
+              .toArray()
+          : Promise.resolve([]),
+        chOids.length > 0
+          ? this.channelsCol()
+              .find({ _id: { $in: chOids } }, { projection: { name: 1 } })
+              .toArray()
+          : Promise.resolve([]),
+      ]);
+      for (const s of spacesDocs) {
+        if (s._id) {
+          spaceMap.set(s._id.toString(), { name: s.name, iconUrl: s.iconKey ?? null });
+        }
+      }
+      for (const c of channelDocs) {
+        if (c._id) {
+          channelMap.set(c._id.toString(), { name: c.name });
+        }
+      }
+    }
+
+    // Deduplicate by userId (preferring a common space if somehow in more than one)
+    const byUser = new Map<
+      string,
+      {
+        userId: string;
+        isCommonSpace: boolean;
+        canJoin: boolean;
+        spaceId: string | null;
+        spaceName: string | null;
+        spaceIconUrl: string | null;
+        channelId: string | null;
+        channelName: string | null;
+        muted: boolean;
+        deafened: boolean;
+        joinedAt?: string;
+      }
+    >();
+
+    for (const p of matched) {
+      const isCommonSpace = commonSpaceIds.has(p.spaceId);
+      const existing = byUser.get(p.userId);
+      if (existing && (existing.isCommonSpace || !isCommonSpace)) {
+        continue;
+      }
+      const sp = isCommonSpace ? spaceMap.get(p.spaceId) : undefined;
+      const ch = isCommonSpace ? channelMap.get(p.channelId) : undefined;
+      byUser.set(p.userId, {
+        userId: p.userId,
+        isCommonSpace,
+        canJoin: isCommonSpace,
+        spaceId: isCommonSpace ? p.spaceId : null,
+        spaceName: isCommonSpace ? sp?.name ?? 'Space' : null,
+        spaceIconUrl: isCommonSpace ? sp?.iconUrl ?? null : null,
+        channelId: isCommonSpace ? p.channelId : null,
+        channelName: isCommonSpace ? ch?.name ?? 'Voice' : null,
+        muted: Boolean(p.muted),
+        deafened: Boolean(p.deafened),
+        joinedAt: p.joinedAt,
+      });
+    }
+
+    const active = Array.from(byUser.values()).sort((a, b) => {
+      if (a.canJoin !== b.canJoin) return a.canJoin ? -1 : 1;
+      return 0;
+    });
+    return { active };
+  }
+
   async moderateVoiceParticipant(
     spaceId: string,
     channelId: string,

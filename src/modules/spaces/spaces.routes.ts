@@ -441,6 +441,20 @@ export const spacesRoutes: FastifyPluginAsync<{ service?: SpacesService }> = asy
     }
   );
 
+  // Active friends/DM peers currently in Space voice channels (with Join button only for common spaces)
+  app.post(
+    '/voice/active-friends',
+    { preHandler: [authenticateRequest] },
+    async (request, reply) => {
+      const bodySchema = z.object({
+        userIds: z.array(z.string()).max(500),
+      });
+      const parsed = bodySchema.parse(request.body ?? {});
+      const result = await service.getActiveFriendsInVoice(request.user.userId, parsed.userIds);
+      return reply.status(200).send(result);
+    }
+  );
+
   // Voice channel participant list / state (cached 5s)
   app.get<{ Params: { id: string; chId: string } }>(
     '/spaces/:id/channels/:chId/voice-state',
