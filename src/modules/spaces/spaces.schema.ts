@@ -223,6 +223,8 @@ export const createChannelSchema = z.object({
     .optional(),
   position: z.number().int().min(0).max(1000).optional(),
   slowModeSeconds: z.number().int().min(0).max(21600).optional(),
+  icon: z.string().trim().max(64).nullable().optional(),
+  iconColor: z.string().trim().regex(/^#[0-9a-fA-F]{6}$/).nullable().optional(),
   permissionOverrides: z.array(channelOverrideSchema).max(100).optional(),
 });
 
@@ -243,6 +245,8 @@ export const editChannelSchema = z.object({
   categoryId: z.string().regex(/^[0-9a-fA-F]{24}$/).nullable().optional(),
   position: z.number().int().min(0).max(1000).optional(),
   slowModeSeconds: z.number().int().min(0).max(21600).optional(),
+  icon: z.string().trim().max(64).nullable().optional(),
+  iconColor: z.string().trim().regex(/^#[0-9a-fA-F]{6}$/).nullable().optional(),
   permissionOverrides: z.array(channelOverrideSchema).max(100).optional(),
 });
 

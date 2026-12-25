@@ -64,6 +64,8 @@ export interface ChannelDocument {
   position: number;
   conversationId: string | null;
   slowModeSeconds?: number;
+  icon?: string | null;
+  iconColor?: string | null;
   permissionOverrides: ChannelPermissionOverride[];
   createdAt: Date;
   updatedAt: Date;

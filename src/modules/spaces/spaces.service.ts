@@ -122,6 +122,8 @@ export interface ChannelResponse {
   position: number;
   conversationId: string | null;
   slowModeSeconds: number;
+  icon?: string | null;
+  iconColor?: string | null;
   permissionOverrides: ChannelPermissionOverride[];
   createdAt: string;
   updatedAt: string;
@@ -590,6 +592,8 @@ export class SpacesService {
       position: doc.position,
       conversationId: doc.conversationId ?? null,
       slowModeSeconds: doc.slowModeSeconds ?? 0,
+      icon: doc.icon ?? null,
+      iconColor: doc.iconColor ?? null,
       permissionOverrides: doc.permissionOverrides ?? [],
       createdAt: (doc.createdAt instanceof Date ? doc.createdAt : new Date(doc.createdAt)).toISOString(),
       updatedAt: (doc.updatedAt instanceof Date ? doc.updatedAt : new Date(doc.updatedAt)).toISOString(),
@@ -2151,6 +2155,8 @@ export class SpacesService {
       topic?: string | null;
       position?: number;
       slowModeSeconds?: number;
+      icon?: string | null;
+      iconColor?: string | null;
       permissionOverrides?: ChannelPermissionOverride[];
     }
   ): Promise<ChannelResponse> {
@@ -2210,6 +2216,8 @@ export class SpacesService {
       position: input.position ?? existingCount,
       conversationId,
       slowModeSeconds: input.slowModeSeconds ?? 0,
+      icon: input.icon ?? null,
+      iconColor: input.iconColor ?? null,
       permissionOverrides: overrides,
       createdAt: now,
       updatedAt: now,
@@ -2244,6 +2252,8 @@ export class SpacesService {
       categoryId?: string | null;
       position?: number;
       slowModeSeconds?: number;
+      icon?: string | null;
+      iconColor?: string | null;
       permissionOverrides?: ChannelPermissionOverride[];
     }
   ): Promise<ChannelResponse> {
@@ -2275,6 +2285,8 @@ export class SpacesService {
     if (input.categoryId !== undefined) update.categoryId = input.categoryId;
     if (input.position !== undefined) update.position = input.position;
     if (input.slowModeSeconds !== undefined) update.slowModeSeconds = input.slowModeSeconds;
+    if (input.icon !== undefined) update.icon = input.icon;
+    if (input.iconColor !== undefined) update.iconColor = input.iconColor;
     if (input.permissionOverrides !== undefined) update.permissionOverrides = input.permissionOverrides;
 
     const updated = await this.channelsCol().findOneAndUpdate(
