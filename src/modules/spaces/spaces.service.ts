@@ -755,17 +755,16 @@ export class SpacesService {
     memberRoles: RoleDocument[];
     channel: ChannelDocument | null;
   }> {
-    const space = await this.requireSpace(spaceId);
-    const member = await this.membersCol().findOne({ spaceId, userId });
-    const roles = await this.rolesCol().find({ spaceId }).sort({ position: 1 }).toArray();
+    const chOid = channelId ? this.parseObjectId(channelId, 'Channel') : null;
+    const [space, member, roles, channel] = await Promise.all([
+      this.requireSpace(spaceId),
+      this.membersCol().findOne({ spaceId, userId }),
+      this.rolesCol().find({ spaceId }).sort({ position: 1 }).toArray(),
+      chOid ? this.channelsCol().findOne({ _id: chOid, spaceId }) : Promise.resolve(null),
+    ]);
 
-    let channel: ChannelDocument | null = null;
-    if (channelId) {
-      const chOid = this.parseObjectId(channelId, 'Channel');
-      channel = await this.channelsCol().findOne({ _id: chOid, spaceId });
-      if (!channel) {
-        throw new NotFoundError('Channel not found', 'channel_not_found');
-      }
+    if (channelId && !channel) {
+      throw new NotFoundError('Channel not found', 'channel_not_found');
     }
 
     const isOwner = space.ownerId === userId;
@@ -1017,13 +1016,49 @@ export class SpacesService {
       this.channelsCol().find({ spaceId }).sort({ position: 1 }).toArray(),
     ]);
 
-    const visibleChannels: ChannelDocument[] = [];
-    for (const ch of channels) {
-      const chRes = await this.resolveEffectivePermissions(spaceId, viewerId, ch._id.toString());
-      if (canView(chRes.permissions)) {
-        visibleChannels.push(ch);
+    // Compute every channel's effective permissions in memory (eliminates N+1 DB storm: ~60 queries -> 4!)
+    const memberRoleIds = new Set(resolved.memberRoles.map((r) => r._id.toString()));
+    const defaultRoleId = resolved.space.defaultRoleId;
+    const mappedRoles = resolved.memberRoles.map((r) => ({
+      id: r._id.toString(),
+      permissions: r.permissions,
+      isDefault: r.isDefault,
+    }));
+
+    const visibleChannels: ChannelDocument[] = channels.filter((ch) => {
+      if (resolved.isOwner) return true;
+      let channelOverridesByRole: ChannelOverrideInput[] | undefined;
+      let memberOverride: ChannelOverrideInput | null = null;
+      if (Array.isArray(ch.permissionOverrides)) {
+        channelOverridesByRole = ch.permissionOverrides
+          .filter((o) => o.targetType === 'role' && memberRoleIds.has(o.targetId))
+          .map((o) => ({
+            targetType: 'role' as const,
+            targetId: o.targetId,
+            isDefault: o.targetId === defaultRoleId,
+            allow: o.allow,
+            deny: o.deny,
+          }));
+        const memberOw = ch.permissionOverrides.find(
+          (o) => o.targetType === 'member' && o.targetId === viewerId
+        );
+        if (memberOw) {
+          memberOverride = {
+            targetType: 'member',
+            targetId: viewerId,
+            allow: memberOw.allow,
+            deny: memberOw.deny,
+          };
+        }
       }
-    }
+      const chPerms = resolvePermissions({
+        isOwner: false,
+        roles: mappedRoles,
+        channelOverridesByRole,
+        memberOverride,
+      });
+      return canView(chPerms);
+    });
 
     return {
       space: this.formatSpace(resolved.space),
