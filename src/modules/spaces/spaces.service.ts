@@ -2641,11 +2641,22 @@ export class SpacesService {
         joinedAt?: string;
       }>;
     };
-    const matched = (data.participants || []).filter((p) => p.userId && allowedSet.has(p.userId));
+    const allParticipants = data.participants || [];
+    const matched = allParticipants.filter((p) => p.userId && allowedSet.has(p.userId));
     if (matched.length === 0) return { active: [] };
 
     const spaceIds = Array.from(new Set(matched.map((p) => p.spaceId)));
     const channelIds = Array.from(new Set(matched.map((p) => p.channelId)));
+
+    // Group all participants by spaceId:channelId so we can show who else is in the VC
+    const byRoom = new Map<string, typeof allParticipants>();
+    for (const p of allParticipants) {
+      if (!p.spaceId || !p.channelId || !p.userId) continue;
+      const key = `${p.spaceId}:${p.channelId}`;
+      const list = byRoom.get(key) ?? [];
+      list.push(p);
+      byRoom.set(key, list);
+    }
 
     const myMemberships = await this.membersCol()
       .find({ userId: actorUserId, spaceId: { $in: spaceIds } }, { projection: { spaceId: 1 } })
@@ -2676,7 +2687,10 @@ export class SpacesService {
       ]);
       for (const s of spacesDocs) {
         if (s._id) {
-          spaceMap.set(s._id.toString(), { name: s.name, iconUrl: s.iconKey ?? null });
+          spaceMap.set(s._id.toString(), {
+            name: s.name,
+            iconUrl: this.resolveAssetUrl(s.iconKey),
+          });
         }
       }
       for (const c of channelDocs) {
@@ -2684,6 +2698,55 @@ export class SpacesService {
           channelMap.set(c._id.toString(), { name: c.name });
         }
       }
+    }
+
+    // Collect other user IDs in common-space rooms to hydrate their name & avatarUrl
+    const otherUserIds = new Set<string>();
+    for (const p of matched) {
+      if (!commonSpaceIds.has(p.spaceId)) continue;
+      const roomList = byRoom.get(`${p.spaceId}:${p.channelId}`) ?? [];
+      for (const rp of roomList) {
+        if (rp.userId && rp.userId !== p.userId) {
+          otherUserIds.add(rp.userId);
+        }
+      }
+    }
+
+    const profileMap = new Map<
+      string,
+      { userId: string; username: string; name: string | null; avatarUrl: string | null }
+    >();
+    if (otherUserIds.size > 0) {
+      await Promise.all(
+        Array.from(otherUserIds)
+          .slice(0, 30)
+          .map(async (uid) => {
+            try {
+              const profRes = await fetch(
+                `${this.coreUrl}/users/${encodeURIComponent(uid)}`,
+                {
+                  headers: { 'x-internal-token': this.internalToken },
+                  signal: AbortSignal.timeout(2000),
+                }
+              );
+              if (profRes.ok) {
+                const prof = (await profRes.json()) as {
+                  username?: string;
+                  name?: string | null;
+                  avatarUrl?: string | null;
+                };
+                profileMap.set(uid, {
+                  userId: uid,
+                  username: prof.username || 'member',
+                  name: prof.name ?? null,
+                  avatarUrl: prof.avatarUrl ?? null,
+                });
+              }
+            } catch {
+              // Non-fatal
+            }
+          })
+      );
     }
 
     // Deduplicate by userId (preferring a common space if somehow in more than one)
@@ -2701,6 +2764,13 @@ export class SpacesService {
         muted: boolean;
         deafened: boolean;
         joinedAt?: string;
+        totalCount: number;
+        others: Array<{
+          userId: string;
+          username: string;
+          name: string | null;
+          avatarUrl: string | null;
+        }>;
       }
     >();
 
@@ -2712,6 +2782,24 @@ export class SpacesService {
       }
       const sp = isCommonSpace ? spaceMap.get(p.spaceId) : undefined;
       const ch = isCommonSpace ? channelMap.get(p.channelId) : undefined;
+      const roomList = byRoom.get(`${p.spaceId}:${p.channelId}`) ?? [];
+      const others = isCommonSpace
+        ? roomList
+            .filter((rp) => rp.userId && rp.userId !== p.userId)
+            .slice(0, 6)
+            .map((rp) => {
+              const prof = profileMap.get(rp.userId);
+              return (
+                prof || {
+                  userId: rp.userId,
+                  username: 'member',
+                  name: null,
+                  avatarUrl: null,
+                }
+              );
+            })
+        : [];
+
       byUser.set(p.userId, {
         userId: p.userId,
         isCommonSpace,
@@ -2724,6 +2812,8 @@ export class SpacesService {
         muted: Boolean(p.muted),
         deafened: Boolean(p.deafened),
         joinedAt: p.joinedAt,
+        totalCount: Math.max(roomList.length, 1),
+        others,
       });
     }
 
