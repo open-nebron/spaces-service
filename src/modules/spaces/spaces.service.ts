@@ -4497,6 +4497,151 @@ export class SpacesService {
     };
   }
 
+  async getInvitePreview(code: string) {
+    const invite = await this.invitesCol().findOne({ code });
+    if (!invite) {
+      throw new NotFoundError('Invite not found', 'invite_not_found');
+    }
+    if (invite.revokedAt) {
+      throw new GoneError('Invite has been revoked', 'invite_revoked');
+    }
+    if (invite.expiresAt && new Date(invite.expiresAt) <= new Date()) {
+      throw new GoneError('Invite has expired', 'invite_expired');
+    }
+    const space = await this.requireSpace(invite.spaceId);
+    const onlineCount = await this.countOnlineMembers(invite.spaceId);
+    return {
+      code: invite.code,
+      space: {
+        id: space._id.toString(),
+        name: space.name,
+        description: space.description ?? null,
+        iconUrl: this.resolveAssetUrl(space.iconKey),
+        bannerUrl: this.resolveAssetUrl(space.bannerKey),
+        memberCount: space.memberCount ?? 1,
+        onlineCount,
+        verified: Boolean(space.verified),
+        category: space.category ?? null,
+        visibility: (space.visibility ?? 'unlisted') as SpaceVisibility,
+      },
+    };
+  }
+
+  private async fetchOpenVoiceParticipants(
+    spaceId: string,
+    channelId: string
+  ): Promise<
+    Array<{
+      userId: string;
+      username: string;
+      name: string | null;
+      avatarUrl: string | null;
+      muted?: boolean;
+      deafened?: boolean;
+    }>
+  > {
+    const redis = this.getOptionalRedis();
+    const cacheKey = `space:voice_state:${spaceId}:${channelId}`;
+    let rawParticipants: any[] = [];
+
+    if (redis) {
+      try {
+        const cached = await redis.get(cacheKey);
+        if (cached) {
+          const parsed = JSON.parse(cached) as { participants?: any[] };
+          rawParticipants = parsed.participants || [];
+        }
+      } catch {
+        // Fallback to live call
+      }
+    }
+
+    if (rawParticipants.length === 0) {
+      try {
+        const res = await fetch(
+          `${this.voiceUrl}/internal/spaces/${encodeURIComponent(spaceId)}/channels/${encodeURIComponent(
+            channelId
+          )}/voice-participants`,
+          {
+            method: 'GET',
+            headers: {
+              'x-internal-token': this.internalToken,
+              'Content-Type': 'application/json',
+            },
+            signal: AbortSignal.timeout(2500),
+          }
+        );
+        if (res.ok) {
+          const payload = (await res.json()) as { participants?: any[] };
+          rawParticipants = payload.participants || [];
+          if (redis) {
+            await redis
+              .set(
+                cacheKey,
+                JSON.stringify({
+                  participants: rawParticipants,
+                  count: rawParticipants.length,
+                  videoLimit: 25,
+                }),
+                'EX',
+                5
+              )
+              .catch(() => undefined);
+          }
+        }
+      } catch {
+        return [];
+      }
+    }
+
+    if (rawParticipants.length === 0) return [];
+
+    const enriched = await Promise.all(
+      rawParticipants.map(async (p) => {
+        const userId = String(p.userId || p.identity || '');
+        if (!userId) return null;
+        let username = p.username || 'member';
+        let name: string | null = p.name || p.displayName || null;
+        let avatarUrl: string | null = p.avatarUrl || null;
+
+        if (!name || !avatarUrl) {
+          try {
+            const profRes = await fetch(
+              `${this.coreUrl}/users/${encodeURIComponent(userId)}`,
+              {
+                headers: { 'x-internal-token': this.internalToken },
+                signal: AbortSignal.timeout(2000),
+              }
+            );
+            if (profRes.ok) {
+              const prof = (await profRes.json()) as {
+                username?: string;
+                name?: string | null;
+                avatarUrl?: string | null;
+              };
+              username = prof.username || username;
+              name = prof.name ?? name;
+              avatarUrl = prof.avatarUrl ?? avatarUrl;
+            }
+          } catch {
+            // Non-fatal
+          }
+        }
+
+        return {
+          userId,
+          username,
+          name,
+          avatarUrl,
+          muted: Boolean(p.muted ?? p.isMuted ?? false),
+          deafened: Boolean(p.deafened ?? p.isDeafened ?? false),
+        };
+      })
+    );
+
+    return enriched.filter((x): x is NonNullable<typeof x> => Boolean(x));
+  }
+
   async getOpenSpace(spaceId: string, viewerId?: string) {
     const space = await this.requireSpace(spaceId);
     if ((space.visibility ?? 'unlisted') !== 'open') {
@@ -4515,6 +4660,26 @@ export class SpacesService {
       this.countOnlineMembers(spaceId),
     ]);
 
+    const voiceChannels = channels.filter((c) => c.kind === 'voice');
+    const voiceStates: Record<
+      string,
+      Array<{
+        userId: string;
+        username: string;
+        name: string | null;
+        avatarUrl: string | null;
+        muted?: boolean;
+        deafened?: boolean;
+      }>
+    > = {};
+
+    await Promise.all(
+      voiceChannels.map(async (vc) => {
+        const chId = vc._id.toString();
+        voiceStates[chId] = await this.fetchOpenVoiceParticipants(spaceId, chId);
+      })
+    );
+
     return {
       space: {
         id: space._id.toString(),
@@ -4530,6 +4695,7 @@ export class SpacesService {
       },
       categories: categories.map((c) => this.formatCategory(c)),
       channels: channels.map((c) => this.formatChannel(c)),
+      voiceStates,
       joined,
     };
   }

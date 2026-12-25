@@ -79,6 +79,17 @@ export const spacesRoutes: FastifyPluginAsync<{ service?: SpacesService }> = asy
     return reply.status(200).send(res);
   });
 
+  // GET /spaces/invites/:code/preview — public preview metadata for invite links (SEO/OG)
+  app.get<{ Params: { code: string } }>(
+    '/spaces/invites/:code/preview',
+    { preHandler: [authenticateOptional] },
+    async (request, reply) => {
+      const code = request.params.code?.trim();
+      const preview = await service.getInvitePreview(code);
+      return reply.status(200).send(preview);
+    }
+  );
+
   // POST /spaces/join/:code — join space via invite code (registered before :id ambiguity)
   app.post<{ Params: { code: string } }>(
     '/spaces/join/:code',
