@@ -51,6 +51,7 @@ import {
   type WelcomeScreenConfig,
 } from '../../db/mongo.js';
 import { getRedisClient } from '../../db/redis.js';
+import { getSpacePlatformConfig } from '../../lib/platform-config.js';
 import { env } from '../../config/env.js';
 import {
   ACCEPTED_EMOJI_TYPES,
@@ -868,6 +869,15 @@ export class SpacesService {
     roles: RoleResponse[];
     myPermissions: string;
   }> {
+    const scfg = await getSpacePlatformConfig(this.getOptionalRedis());
+    const ownedCount = await this.spacesCol().countDocuments({ ownerId });
+    if (ownedCount >= scfg.spaces.maxSpacesPerUser) {
+      throw new BadRequestError(
+        `Maximum of ${scfg.spaces.maxSpacesPerUser} spaces per user reached`,
+        'space_limit_reached'
+      );
+    }
+
     const now = new Date();
     const spaceOid = new ObjectId();
     const spaceId = spaceOid.toString();
@@ -1240,6 +1250,14 @@ export class SpacesService {
       return { space: this.formatSpace(space), alreadyMember: true };
     }
 
+    const scfg = await getSpacePlatformConfig(this.getOptionalRedis());
+    if ((space.memberCount ?? 0) >= scfg.spaces.maxUsersPerSpace) {
+      throw new BadRequestError(
+        `Space has reached the maximum of ${scfg.spaces.maxUsersPerSpace} members`,
+        'space_full'
+      );
+    }
+
     if (invite.maxUses !== null && invite.uses >= invite.maxUses) {
       throw new GoneError('Invite has reached its maximum number of uses', 'invite_exhausted');
     }
@@ -1572,6 +1590,14 @@ export class SpacesService {
       'missing_permission',
       'Missing MANAGE_ROLES permission'
     );
+
+    const scfg = await getSpacePlatformConfig(this.getOptionalRedis());
+    if (resolved.roles.length >= scfg.spaces.maxRolesPerSpace) {
+      throw new BadRequestError(
+        `Space has reached the maximum of ${scfg.spaces.maxRolesPerSpace} roles`,
+        'role_limit_reached'
+      );
+    }
 
     const requestedPerms = parsePermissions(input.permissions);
     if (isAdministrator(requestedPerms) && !resolved.isOwner && !isAdministrator(resolved.permissions)) {
@@ -2167,6 +2193,15 @@ export class SpacesService {
       'missing_permission',
       'Missing MANAGE_CHANNELS permission'
     );
+
+    const scfg = await getSpacePlatformConfig(this.getOptionalRedis());
+    const existingChannels = await this.channelsCol().countDocuments({ spaceId });
+    if (existingChannels >= scfg.spaces.maxChannelsPerSpace) {
+      throw new BadRequestError(
+        `Space has reached the maximum of ${scfg.spaces.maxChannelsPerSpace} channels`,
+        'channel_limit_reached'
+      );
+    }
 
     if (input.categoryId) {
       const catOid = this.parseObjectId(input.categoryId, 'Category');
@@ -4313,9 +4348,11 @@ export class SpacesService {
         'invalid_asset_type'
       );
     }
-    if (input.contentLength !== undefined && input.contentLength > MAX_SPACE_ASSET_BYTES) {
+    const scfg = await getSpacePlatformConfig(this.getOptionalRedis());
+    const maxAssetBytes = scfg.spaces.maxAssetUploadMb * 1024 * 1024;
+    if (input.contentLength !== undefined && input.contentLength > maxAssetBytes) {
       throw new BadRequestError(
-        `Space asset must not exceed ${MAX_SPACE_ASSET_BYTES} bytes`,
+        `Space asset must not exceed ${scfg.spaces.maxAssetUploadMb} MB`,
         'asset_too_large'
       );
     }
@@ -4334,9 +4371,13 @@ export class SpacesService {
     if (input.contentLength !== undefined && input.contentLength > MAX_EMOJI_BYTES) {
       throw new BadRequestError(`Emoji file must not exceed ${MAX_EMOJI_BYTES} bytes`, 'emoji_too_large');
     }
+    const scfg = await getSpacePlatformConfig(this.getOptionalRedis());
     const existingCount = await this.emojisCol().countDocuments({ spaceId });
-    if (existingCount >= 50) {
-      throw new BadRequestError('Space has reached maximum of 50 custom emojis', 'emoji_limit_reached');
+    if (existingCount >= scfg.spaces.maxCustomEmojisPerSpace) {
+      throw new BadRequestError(
+        `Space has reached maximum of ${scfg.spaces.maxCustomEmojisPerSpace} custom emojis`,
+        'emoji_limit_reached'
+      );
     }
     return this.emojiPresignFn(spaceId, input.contentType);
   }
@@ -4451,6 +4492,15 @@ export class SpacesService {
     const tpl = SPACE_TEMPLATES[input.templateId];
     if (!tpl) {
       throw new BadRequestError('Invalid templateId', 'invalid_template');
+    }
+
+    const scfg = await getSpacePlatformConfig(this.getOptionalRedis());
+    const ownedCount = await this.spacesCol().countDocuments({ ownerId });
+    if (ownedCount >= scfg.spaces.maxSpacesPerUser) {
+      throw new BadRequestError(
+        `Maximum of ${scfg.spaces.maxSpacesPerUser} spaces per user reached`,
+        'space_limit_reached'
+      );
     }
 
     const now = new Date();
