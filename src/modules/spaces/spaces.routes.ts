@@ -101,6 +101,33 @@ export const spacesRoutes: FastifyPluginAsync<{ service?: SpacesService }> = asy
     }
   );
 
+  // GET /spaces/:id/open — no-login, no-join read-only view of an open community space
+  app.get<{ Params: { id: string } }>(
+    '/spaces/:id/open',
+    { preHandler: [authenticateOptional] },
+    async (request, reply) => {
+      const { id } = spaceIdParamSchema.parse(request.params);
+      const data = await service.getOpenSpace(id, request.user?.userId);
+      return reply.status(200).send(data);
+    }
+  );
+
+  // GET /spaces/:id/open/channels/:chId/messages — public messages for open community channels
+  app.get<{
+    Params: { id: string; chId: string };
+    Querystring: { limit?: string; before?: string };
+  }>(
+    '/spaces/:id/open/channels/:chId/messages',
+    { preHandler: [authenticateOptional] },
+    async (request, reply) => {
+      const { id, chId } = spaceChannelParamSchema.parse(request.params);
+      const limit = request.query?.limit ? Number(request.query.limit) : undefined;
+      const before = request.query?.before?.trim() || undefined;
+      const data = await service.getOpenChannelMessages(id, chId, { limit, before });
+      return reply.status(200).send(data);
+    }
+  );
+
   // GET /spaces/:id — space metadata + visible channels + roles + myPermissions
   app.get<{ Params: { id: string } }>(
     '/spaces/:id',

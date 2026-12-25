@@ -3594,7 +3594,7 @@ export class SpacesService {
     nextCursor: string | null;
   }> {
     const limit = Math.min(Math.max(query.limit ?? 20, 1), 50);
-    const filter: Record<string, any> = { visibility: 'public' };
+    const filter: Record<string, any> = { visibility: { $in: ['public', 'open'] } };
     if (query.category && query.category !== 'all') {
       filter.category = query.category;
     }
@@ -3710,7 +3710,7 @@ export class SpacesService {
     }
 
     const visibility = space.visibility ?? 'unlisted';
-    if (visibility === 'public') {
+    if (visibility === 'public' || visibility === 'open') {
       const res = await this.addMemberToSpace(space, userId, userId);
       return {
         status: 'joined' as const,
@@ -4495,6 +4495,84 @@ export class SpacesService {
       roles: roleDocs.map((r) => this.formatRole(r)),
       myPermissions: permissions.toString(),
     };
+  }
+
+  async getOpenSpace(spaceId: string, viewerId?: string) {
+    const space = await this.requireSpace(spaceId);
+    if ((space.visibility ?? 'unlisted') !== 'open') {
+      throw new ForbiddenError('This space is not an open community', 'space_not_open');
+    }
+
+    let joined = false;
+    if (viewerId) {
+      const member = await this.membersCol().findOne({ spaceId, userId: viewerId });
+      joined = Boolean(member);
+    }
+
+    const [categories, channels, onlineCount] = await Promise.all([
+      this.categoriesCol().find({ spaceId }).sort({ position: 1, _id: 1 }).toArray(),
+      this.channelsCol().find({ spaceId }).sort({ position: 1, _id: 1 }).toArray(),
+      this.countOnlineMembers(spaceId),
+    ]);
+
+    return {
+      space: {
+        id: space._id.toString(),
+        name: space.name,
+        description: space.description ?? null,
+        iconUrl: this.resolveAssetUrl(space.iconKey),
+        bannerUrl: this.resolveAssetUrl(space.bannerKey),
+        memberCount: space.memberCount ?? 1,
+        onlineCount,
+        verified: Boolean(space.verified),
+        category: space.category ?? null,
+        visibility: 'open' as SpaceVisibility,
+      },
+      categories: categories.map((c) => this.formatCategory(c)),
+      channels: channels.map((c) => this.formatChannel(c)),
+      joined,
+    };
+  }
+
+  async getOpenChannelMessages(
+    spaceId: string,
+    channelId: string,
+    query: { limit?: number; before?: string }
+  ) {
+    const space = await this.requireSpace(spaceId);
+    if ((space.visibility ?? 'unlisted') !== 'open') {
+      throw new ForbiddenError('This space is not an open community', 'space_not_open');
+    }
+
+    const channel = await this.channelsCol().findOne({
+      _id: new ObjectId(channelId),
+      spaceId,
+    });
+    if (!channel) {
+      throw new NotFoundError('Channel not found', 'channel_not_found');
+    }
+    if (!channel.conversationId) {
+      return { data: [], hasMore: false, nextCursor: null };
+    }
+
+    const limit = Math.min(Math.max(query.limit ?? 50, 1), 100);
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (query.before) params.set('before', query.before);
+
+    const res = await fetch(
+      `${this.chatUrl}/internal/channels/${encodeURIComponent(channel.conversationId)}/messages?${params.toString()}`,
+      {
+        headers: {
+          'x-internal-token': this.internalToken,
+        },
+      }
+    );
+
+    if (!res.ok) {
+      throw new Error(`Failed to fetch open channel messages (${res.status})`);
+    }
+
+    return res.json();
   }
 
   async runDailyStatsJob(dateStr?: string) {

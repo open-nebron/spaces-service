@@ -47,7 +47,7 @@ export const spaceCategoryParamSchema = z.object({
   ),
 });
 
-export const SPACE_VISIBILITIES = ['public', 'unlisted', 'private'] as const;
+export const SPACE_VISIBILITIES = ['public', 'unlisted', 'private', 'open'] as const;
 export const SPACE_CATEGORIES = ['gaming', 'community', 'study', 'team', 'tech', 'creative', 'general'] as const;
 export const SPACE_TEMPLATE_IDS = ['gaming', 'community', 'study', 'team'] as const;
 

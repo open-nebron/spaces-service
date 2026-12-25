@@ -9,7 +9,7 @@ export interface WelcomeScreenConfig {
   questions: string[];
 }
 
-export type SpaceVisibility = 'public' | 'unlisted' | 'private';
+export type SpaceVisibility = 'public' | 'unlisted' | 'private' | 'open';
 
 export interface SpaceDocument {
   _id?: any;
